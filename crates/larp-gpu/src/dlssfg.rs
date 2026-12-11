@@ -1792,6 +1792,13 @@ impl Presenting {
         {
             return Some(p.clone());
         }
+        // Release the old full-res pictures BEFORE allocating new ones so a
+        // resolution/multiplier/format change does not peak at 2x FG VRAM.
+        if self.pictures.is_some() {
+            self.wait();
+            self.retiring.clear();
+            self.pictures = None;
+        }
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: u64::from(size[0]),
@@ -2302,6 +2309,7 @@ fn switch(
             p.land();
         }
         forget_inputs();
+        crate::hudless::clear();
         GENERATED_EACH.store(0, Relaxed);
         RUNNING.store(0, Relaxed);
         tracing::info!("frame generation: off; the title's frames are presented as they are");
@@ -2459,6 +2467,13 @@ pub(crate) fn present(
     let reset = p.anew || inputs.reset || p.earlier.is_none();
     let earlier = p.earlier.unwrap_or(view);
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
+    // Drop a superseded FG feature BEFORE creating the new one so old and new
+    // NGX/FSR-FG allocations do not coexist in VRAM.
+    if feature.is_none() && p.feature.is_some() {
+        p.wait();
+        p.retiring.clear();
+        p.feature = None;
+    }
     let mut made = None;
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
@@ -2700,15 +2715,23 @@ pub(crate) fn present(
 /// waits to be shown, and no list of ours that names a buffer still runs.
 pub(crate) fn before_resize() {
     MIDFRAME_TARGET.store(0, Release);
-    let mut presenting = held(&PRESENTING);
-    let Some(p) = presenting.as_mut() else { return };
-    p.mid.observe.clear();
-    DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
-    p.waiting.clear();
-    p.anchor = None;
-    p.anew = true;
-    p.earlier = None;
-    p.wait();
+    {
+        let mut presenting = held(&PRESENTING);
+        if let Some(p) = presenting.as_mut() {
+            p.mid.observe.clear();
+            DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
+            p.waiting.clear();
+            p.anchor = None;
+            p.anew = true;
+            p.earlier = None;
+            p.wait();
+            p.retiring.clear();
+            p.pictures = None;
+            p.feature = None;
+            p.refused = None;
+        }
+    }
+    crate::hudless::clear();
 }
 
 /// Whether the steps between shown pictures start when the card has made

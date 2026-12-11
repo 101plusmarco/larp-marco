@@ -197,6 +197,13 @@ pub(crate) fn last_figures() -> Option<Figures> {
     LOOK.try_lock().ok()?.figures
 }
 
+/// Invalidates the cached DXGI memory-usage sample so the next budget check
+/// queries fresh VRAM usage after a settings-reset reclaim.
+pub(crate) fn invalidate() {
+    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    l.at = None;
+}
+
 /// The texture detail the player asked for (`larp_game` `settings.rs`
 /// `Target::TextureDetail`): how many levels below the title's choice every
 /// streamed texture is asked for, 0 to 2. The title's own band choice is
@@ -735,5 +742,16 @@ mod tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+
+    #[test]
+    fn invalidate_clears_cached_look_timestamp() {
+        {
+            let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            l.at = Some(Instant::now());
+        }
+        invalidate();
+        let l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(l.at.is_none());
     }
 }

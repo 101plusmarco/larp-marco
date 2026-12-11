@@ -225,47 +225,80 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
+/// Drops cached layouts from superseded alias-pool placements or freed
+/// reservations, releasing `poolheap`'s own references to old `ID3D12Heap`s
+/// outside [`STATE`]'s lock.
+pub(crate) fn drop_stale_layouts() {
+    let placement = crate::regions::pool_placements();
+    let live = crate::regions::pool_ranges();
+    let stale: Vec<Layout> = {
+        let mut g = state();
+        let Some(s) = g.as_mut() else { return };
+        s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
+        let mut stale = Vec::new();
+        let mut i = 0;
+        while i < s.layouts.len() {
+            if s.layouts[i].placement == placement && live.contains(&s.layouts[i].range) {
+                i += 1;
+            } else {
+                stale.push(s.layouts.swap_remove(i));
+            }
+        }
+        stale
+    };
+    drop(stale);
+}
+
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
     let range = crate::regions::pool_range_of(address)?;
     if !crate::cardmem::share_pool() {
         return None;
     }
     let placement = crate::regions::pool_placements();
-    let mut g = state();
-    let s = g.as_mut()?;
-    if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
-        // The layouts of placements before this one go, and of reservations
-        // the title freed: their heaps stay with what is still placed in
-        // them.
-        let live = crate::regions::pool_ranges();
-        s.layouts.retain(|l| l.placement == placement && live.contains(&l.range));
-        s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
-        if s.refused.contains(&(range.0, range.1, placement)) {
+    let mut retried = false;
+    loop {
+        let mut g = state();
+        let s = g.as_mut()?;
+        if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
+            // The layouts of placements before this one go, and of reservations
+            // the title freed: their heaps stay with what is still placed in
+            // them.
+            let live = crate::regions::pool_ranges();
+            s.layouts.retain(|l| l.placement == placement && live.contains(&l.range));
+            s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
+            if s.refused.contains(&(range.0, range.1, placement)) {
+                return None;
+            }
+            match lay_out(&s.members, range, placement) {
+                Ok(layout) => s.layouts.push(layout),
+                Err(Why::Busy) => {
+                    COUNT[BUSY].fetch_add(1, Relaxed);
+                    return None;
+                }
+                Err(Why::NoHeap) => {
+                    if !retried {
+                        retried = true;
+                        drop(g);
+                        crate::reclaim_for_pool_retry();
+                        continue;
+                    }
+                    COUNT[NO_HEAP].fetch_add(1, Relaxed);
+                    s.refused.push((range.0, range.1, placement));
+                    return None;
+                }
+            }
+        }
+        let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
+        let Some(place) = layout.places.get(&address) else {
+            COUNT[LATE].fetch_add(1, Relaxed);
+            return None;
+        };
+        if !same(&place.desc, desc) {
+            COUNT[UNLIKE].fetch_add(1, Relaxed);
             return None;
         }
-        match lay_out(&s.members, range, placement) {
-            Ok(layout) => s.layouts.push(layout),
-            Err(Why::Busy) => {
-                COUNT[BUSY].fetch_add(1, Relaxed);
-                return None;
-            }
-            Err(Why::NoHeap) => {
-                COUNT[NO_HEAP].fetch_add(1, Relaxed);
-                s.refused.push((range.0, range.1, placement));
-                return None;
-            }
-        }
+        return Some((layout.heaps[place.heap].clone(), place.offset));
     }
-    let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
-    let Some(place) = layout.places.get(&address) else {
-        COUNT[LATE].fetch_add(1, Relaxed);
-        return None;
-    };
-    if !same(&place.desc, desc) {
-        COUNT[UNLIKE].fetch_add(1, Relaxed);
-        return None;
-    }
-    Some((layout.heaps[place.heap].clone(), place.offset))
 }
 
 enum Why {

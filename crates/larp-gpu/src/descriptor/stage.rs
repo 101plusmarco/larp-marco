@@ -2215,6 +2215,58 @@ fn sweep_table_incremental(
     swept
 }
 
+/// Sweeps every allocated page of `table` for entries whose key is already `0`
+/// (forgotten via [`forgot`]) and collects their `Ended::Kept` handles into
+/// `retired` without touching live entries (`e.key != 0`).
+fn sweep_table_forgotten(
+    table: &Table,
+    ranged: &Mutex<Option<Ranged<u32, u32>>>,
+    let_go: N,
+    retired: &mut Vec<Ended>,
+) {
+    for (p, page) in table.0.iter().enumerate() {
+        let Some(page) = page.get() else { continue };
+        for (n, e) in page.iter().enumerate() {
+            if e.used.load(Relaxed) == 0 || e.key.load(Acquire) != 0 {
+                continue;
+            }
+            let Ok(mut held) = e.kept.try_lock() else { continue };
+            if e.key.load(Acquire) != 0 {
+                continue;
+            }
+            e.used.store(0, Relaxed);
+            e.view.store(std::ptr::null_mut(), Release);
+            if let Some(kept) = held.take() {
+                count(let_go);
+                if kept.range.is_some()
+                    && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+                {
+                    ranged.remove((p * PAGE + n) as u32);
+                }
+                retired.push(Ended::Kept(kept));
+            }
+        }
+    }
+}
+
+/// Sweeps EVERY allocated page of `TABLE` and `PLACED_TABLE` for entries whose
+/// key was already cleared (`e.key == 0`, e.g. via [`forgot`] when the title
+/// released its old render targets during a frame reset) and immediately
+/// retires their `Kept` handles instead of waiting up to 16 frames for the
+/// incremental sweep.
+pub(crate) fn sweep_forgotten() {
+    let mut retired: Vec<Ended> = Vec::new();
+    for (table, ranged, let_go) in [
+        (&TABLE, &RANGED, N::LetGo),
+        (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced),
+    ] {
+        sweep_table_forgotten(table, ranged, let_go, &mut retired);
+    }
+    if !retired.is_empty() {
+        retire_all(retired);
+    }
+}
+
 /// Every [`SWEEP_FRAMES`] frames: lets go of the kept views no list used
 /// for [`IDLE_FRAMES`] frames and of those that answer no more, and ends
 /// the sets of threads that make views no more. Called before a submission
@@ -2939,5 +2991,32 @@ mod tests {
              old p50={op50:.2}us p95={op95:.2}us p99={op99:.2}us allocs={old_allocs} bytes={old_bytes} max_pages={old_max_pages} max_retired={old_max_retired} | \
              new p50={np50:.2}us p95={np95:.2}us p99={np99:.2}us allocs={new_allocs} bytes={new_bytes} max_pages={new_max_pages} max_retired={new_max_retired}"
         );
+    }
+
+    #[test]
+    fn sweep_table_forgotten_reclaims_all_pages_immediately_and_preserves_live() {
+        let table = Table([const { OnceLock::new() }; PAGES]);
+        let ranged = Mutex::new(None);
+        // Populate 12 pages (> 4 so incremental sweep would take multiple passes):
+        // slot 0 on each page is forgotten (key cleared to 0), slot 1 stays live.
+        for p in 0..12 {
+            init_page(&table, p);
+            let forgotten_idx = (p * PAGE) as u32;
+            let live_idx = (p * PAGE + 1) as u32;
+            put_entry(&table, &ranged, forgotten_idx, 100, 1, None);
+            put_entry(&table, &ranged, live_idx, 100, 2, None);
+            // Simulate `stage::forgot` zeroing only `e.key` while `e.kept` still holds the resource.
+            table.0[p].get().unwrap()[0].key.store(0, Release);
+        }
+        let mut retired = Vec::new();
+        sweep_table_forgotten(&table, &ranged, N::LetGo, &mut retired);
+        assert_eq!(retired.len(), 12, "all 12 forgotten entries across all pages must be reclaimed in one sweep");
+        for p in 0..12 {
+            let page = table.0[p].get().unwrap();
+            assert!(page[0].kept.lock().unwrap().is_none(), "forgotten entry kept must be dropped");
+            assert_eq!(page[0].used.load(Relaxed), 0);
+            assert!(page[1].kept.lock().unwrap().is_some(), "live entry must remain intact");
+            assert_ne!(page[1].key.load(Acquire), 0);
+        }
     }
 }

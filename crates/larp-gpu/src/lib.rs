@@ -216,4 +216,44 @@ pub use watch::{
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
 
+/// Reclaims VRAM synchronously across a graphics-settings / frame reset so old
+/// render targets, alias-pool heaps, staged views, and RT caches actually drop
+/// before the title allocates its new targets (preventing WDDM over-budget
+/// VRAM eviction to system RAM and permanent ~5 FPS PCIe paging).
+/// Must be called with no `larp-gpu` locks held.
+pub(crate) fn reclaim_for_reset() {
+    if host::host_if_initialized().is_none() {
+        return;
+    }
+    host::settle_and_drain();
+    poolheap::drop_stale_layouts();
+    slotfree::release_non_held_kept();
+    descriptor::stage::sweep_forgotten();
+    rt::on_reset();
+    host::drain_retired_sync();
+    cardmem::invalidate();
+}
+
+/// Best-effort VRAM reclaim invoked if `poolheap::lay_out` fails `CreateHeap`
+/// (`Why::NoHeap`) before permanently blacklisting the alias pool. Skips
+/// `settle_and_drain` and `slotfree` if the calling thread is already inside
+/// `Host::submit` (holding `Host::submitted`) so it can never self-deadlock.
+pub(crate) fn reclaim_for_pool_retry() {
+    if host::host_if_initialized().is_none() {
+        return;
+    }
+    let outside_submit = !host::in_submit();
+    if outside_submit {
+        host::settle_and_drain();
+    }
+    poolheap::drop_stale_layouts();
+    if outside_submit {
+        slotfree::release_non_held_kept();
+    }
+    descriptor::stage::sweep_forgotten();
+    rt::on_reset();
+    host::drain_retired_sync();
+    cardmem::invalidate();
+}
+
 pub mod hud_layout;

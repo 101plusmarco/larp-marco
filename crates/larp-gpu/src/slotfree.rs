@@ -73,6 +73,9 @@ struct Waiting {
     /// The last submission started when [`FRAMES`] frames had begun since
     /// the free; 0 until then.
     stamp: u64,
+    /// True once [`release_non_held_kept`] has already dropped this slot's
+    /// non-texevents `HostHeap::kept` resource during a frame reset.
+    kept_released: bool,
 }
 
 struct Queue {
@@ -93,7 +96,24 @@ impl Queue {
     }
 
     fn push(&mut self, slot: u64, frame: u64) {
-        self.entries.push_back(Waiting { slot, frame, stamp: 0 });
+        self.entries.push_back(Waiting { slot, frame, stamp: 0, kept_released: false });
+    }
+
+    /// Collects queued slots whose non-texevents `HostHeap::kept` has not yet
+    /// been released during a reset, marking them so repeated resets are
+    /// idempotent while keeping every slot queued for its full [`FRAMES`] delay.
+    fn take_unreleased_kept(&mut self) -> Vec<u64> {
+        self.entries
+            .iter_mut()
+            .filter_map(|w| {
+                if w.kept_released {
+                    None
+                } else {
+                    w.kept_released = true;
+                    Some(w.slot)
+                }
+            })
+            .collect()
     }
 
     /// Stamps newly eligible entries starting at `self.stamped` and drains all
@@ -301,6 +321,35 @@ pub(crate) fn nulled(handle: u64, buffer: bool, what: impl FnOnce() -> String, h
     None
 }
 
+/// After the GPU has settled during a frame reset, releases `HostHeap::kept`
+/// for queued view slots that are NOT held by `crate::texevents` (e.g. freed
+/// render targets and alias-pool textures). The slots remain queued for their
+/// normal [`FRAMES`] delay before going back to the title's allocator, so no
+/// slot is reused early while old targets and alias-pool heaps drop before new
+/// ones allocate.
+pub(crate) fn release_non_held_kept() {
+    if !HAS_WAITING.load(Acquire) {
+        return;
+    }
+    let slots: Vec<u64> = {
+        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        q.take_unreleased_kept()
+    };
+    if slots.is_empty() {
+        return;
+    }
+    for slot in slots {
+        if crate::texevents::freed_held(slot, None, false) {
+            continue;
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            w.remove(&slot);
+        }
+        crate::descriptor::view_slot_returning(slot);
+    }
+}
+
 /// The title's frame reset begins (`crate::dlss::resetting`): diagnostics
 /// builds say the next [`SAID`] nulls of [`nulled`] again, those of what the
 /// reset releases.
@@ -438,7 +487,7 @@ mod tests {
             for _ in 0..5 {
                 slot += 0x20;
                 fast.push(slot, frame);
-                reference.push_back(Waiting { slot, frame, stamp: 0 });
+                reference.push_back(Waiting { slot, frame, stamp: 0, kept_released: false });
                 let got = fast.take_ready(frame, started, finished);
                 let exp = ref_take_ready(&mut reference, frame, started, finished);
                 assert_eq!(got, exp);
@@ -460,7 +509,7 @@ mod tests {
         for _ in 0..=LIMIT + 10 {
             slot += 0x20;
             fast.push(slot, frame);
-            reference.push_back(Waiting { slot, frame, stamp: 0 });
+            reference.push_back(Waiting { slot, frame, stamp: 0, kept_released: false });
         }
         let got = fast.take_ready(frame, started, finished);
         let exp = ref_take_ready(&mut reference, frame, started, finished);
@@ -479,7 +528,7 @@ mod tests {
         for _ in 0..5 {
             slot += 0x20;
             fast.push(slot, frame);
-            reference.push_back(Waiting { slot, frame, stamp: 0 });
+            reference.push_back(Waiting { slot, frame, stamp: 0, kept_released: false });
         }
         let got = fast.take_ready(frame, started, finished);
         let exp = ref_take_ready(&mut reference, frame, started, finished);
@@ -487,6 +536,27 @@ mod tests {
         assert_eq!(got.1, 5);
         assert_eq!(fast.stamped, LIMIT - 5);
         check_invariant(&fast, &reference);
+    }
+
+    #[test]
+    fn take_unreleased_kept_is_idempotent_and_preserves_frame_delay() {
+        let mut q = Queue::new();
+        q.push(0x100, 10);
+        q.push(0x200, 10);
+        assert_eq!(q.take_unreleased_kept(), vec![0x100, 0x200]);
+        // Second call before new pushes returns nothing.
+        assert!(q.take_unreleased_kept().is_empty());
+        // Entries stay queued and are NOT returned early to the title's pool.
+        assert_eq!(q.entries.len(), 2);
+        assert!(q.take_ready(11, 5, 5).0.is_empty());
+        // Newly pushed slot is returned on the next reset.
+        q.push(0x300, 11);
+        assert_eq!(q.take_unreleased_kept(), vec![0x300]);
+        // Normal 3-frame wait still returns all 3 slots in order.
+        let (ready, early, _) = q.take_ready(14, 6, 6);
+        assert_eq!(ready, vec![0x100, 0x200, 0x300]);
+        assert_eq!(early, 0);
+        assert!(q.entries.is_empty());
     }
 
     #[test]
@@ -501,7 +571,7 @@ mod tests {
             for i in 0..2_800u64 {
                 let s = (f << 20) + i * 32;
                 fast.push(s, f);
-                old.push_back(Waiting { slot: s, frame: f, stamp: 0 });
+                old.push_back(Waiting { slot: s, frame: f, stamp: 0, kept_released: false });
             }
         }
         // Frame 4: frame-1 entries get stamped with stamp=10 (still in flight, finished=9).
@@ -512,7 +582,7 @@ mod tests {
         let t0 = Instant::now();
         for i in 0..defers {
             let s = (5u64 << 20) + i * 32;
-            old.push_back(Waiting { slot: s, frame: 4, stamp: 0 });
+            old.push_back(Waiting { slot: s, frame: 4, stamp: 0, kept_released: false });
             let (ready, _, _) = ref_take_ready(&mut old, 4, 10, 9);
             std::hint::black_box(ready);
         }

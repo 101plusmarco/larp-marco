@@ -840,6 +840,10 @@ struct State {
     most: u32,
     /// True after `slDLSSGSetOptions` stepped down from a rejected higher count.
     stepped_down: bool,
+    /// True when Streamline was told `DLSSG_OFF` with
+    /// `DLSSG_RETAIN_RESOURCES_WHEN_OFF` (e.g. paused in a menu while FG is
+    /// still enabled) so turning FG off completely knows to release VRAM.
+    retained: bool,
     /// The input copies tagged last: kept until a later present.
     kept: Vec<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
@@ -919,8 +923,8 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     PRESENTS.fetch_add(1, Relaxed);
     let wanted = crate::dlssfg::asked_count();
-    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let state = state.get_or_insert_with(State::default);
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let state = guard.get_or_insert_with(State::default);
     let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
     let previous_sizes = state.previous_sizes.take();
     if frame == 0 {
@@ -928,12 +932,20 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         if wanted != 0 {
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
-        switch(functions, state, false, wanted, size);
+        let clear_hudless = switch(functions, state, false, wanted, size);
+        drop(guard);
+        if clear_hudless {
+            crate::hudless::clear();
+        }
         return;
     }
     let Some(token) = frame_token(sl, index(frame)) else {
         once!(warn, frame, "Streamline: no frame token");
-        switch(functions, state, false, wanted, size);
+        let clear_hudless = switch(functions, state, false, wanted, size);
+        drop(guard);
+        if clear_hudless {
+            crate::hudless::clear();
+        }
         return;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -1000,9 +1012,13 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             crate::host::retire(old);
         }
     }
-    switch(functions, state, tagged, wanted, size);
+    let clear_hudless = switch(functions, state, tagged, wanted, size);
     if tagged && state.on {
         state.previous_sizes = sizes;
+    }
+    drop(guard);
+    if clear_hudless {
+        crate::hudless::clear();
     }
 }
 
@@ -1012,8 +1028,10 @@ fn kept_limit(swapchain_buffers: u32) -> usize {
     (swapchain_buffers as usize).saturating_add(2)
 }
 
-fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
-    let Some(set_options) = functions.dlssg_set_options else { return };
+/// Returns `true` if Streamline FG was switched off by the user (`wanted == 0`)
+/// and the caller should also clear `crate::hudless` outside `STATE`'s lock.
+fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) -> bool {
+    let Some(set_options) = functions.dlssg_set_options else { return false };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let on = on && wanted != 0;
     if on && state.native_most == 0 {
@@ -1037,16 +1055,21 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         }
     }
     let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
-    if on == state.on && generated == state.generated {
-        return;
+    let release_retained = !on && wanted == 0 && state.retained;
+    if on == state.on && generated == state.generated && !release_retained {
+        return false;
     }
     if on {
         crate::mfg::try_unlock_loaded_providers();
     }
+    // Retain Streamline's DLSS-G resources only while FG is still enabled
+    // (`wanted != 0`, e.g. paused in a menu); release them when the user turns
+    // FG completely off (`wanted == 0`).
+    let retain = wanted != 0;
     let try_set = |enable: bool, gen_count: u32| -> i32 {
         let mut options = abi::DlssgOptions::new(if enable { abi::DLSSG_ON } else { abi::DLSSG_OFF });
         options.num_frames_to_generate = gen_count.max(1);
-        options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        options.flags = if retain { abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF } else { 0 };
         options.num_back_buffers = buffers();
         options.color_width = size[0];
         options.color_height = size[1];
@@ -1063,6 +1086,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         }
         state.on = on;
         state.generated = generated;
+        state.retained = !on && retain;
         if on && !crate::mfg::gate_patched() {
             crate::mfg::try_unlock_loaded_providers();
             let unlocked = crate::mfg::effective_max_generated(state.native_most.max(1)).clamp(1, 5);
@@ -1074,8 +1098,14 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         if !on {
             FG_PER.store(1, Relaxed);
             QUIET.store(0, Relaxed);
+            if wanted == 0 {
+                for old in state.kept.drain(..) {
+                    crate::host::retire(old);
+                }
+                return true;
+            }
         }
-        return;
+        return false;
     }
     if on && generated > 1 {
         let mut fallbacks = Vec::with_capacity(2);
@@ -1099,12 +1129,14 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
             if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
                 state.on = true;
                 state.generated = fallback;
+                state.retained = false;
                 state.most = state.most.min(fallback);
                 state.stepped_down = true;
-                return;
+                return false;
             }
         }
     }
+    false
 }
 
 unsafe extern "C" fn present_error(error: *const i32) {
@@ -1165,7 +1197,11 @@ pub(crate) fn resizing() {
         unsafe { set_options(&viewport, &options) };
         s.on = false;
         s.generated = 0;
+        s.retained = false;
         s.previous_sizes = None;
+        for old in s.kept.drain(..) {
+            crate::host::retire(old);
+        }
         FG_PER.store(1, Relaxed);
         QUIET.store(0, Relaxed);
     }

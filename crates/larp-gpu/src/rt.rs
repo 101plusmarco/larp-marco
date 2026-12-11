@@ -1193,8 +1193,29 @@ fn end_at(at: u64) {
 /// diagnostics' records of it. Dropped here, with no lock of this module held: its buffer, and
 /// its range of a [`Slab`], live on while a top level or a list holds them.
 fn ended(at: u64, gone: Option<Structure>) {
-    // The heap slots that show it keep it until the title writes them again.
-    if let Some(old) = heap_slots().as_mut().and_then(|s| s.built.remove(&at)) {
+    // A bottom level ended: `BOTTOMS` already advanced, so any cached `LIVE`
+    // snapshot is stale and would otherwise pin freed BLAS slabs, sparse block
+    // spans, and `POSITIONS` chunks forever if RT is turned off.
+    if gone.as_ref().is_some_and(|s| !s.top) {
+        let stale_live = LIVE.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(stale_live);
+    }
+    // The heap slots that show it stop keeping its buffer/span/holds (any
+    // in-flight lists keep their own refs until retired).
+    let mut retired_shown: Vec<Shown> = Vec::new();
+    if let Some(s) = heap_slots().as_mut() {
+        if let Some(old) = s.built.remove(&at) {
+            retired_shown.push(old);
+        }
+        for (title, now) in s.by_handle.values_mut() {
+            if *title == at
+                && let Some(old) = now.take()
+            {
+                retired_shown.push(old);
+            }
+        }
+    }
+    for old in retired_shown {
         crate::host::retire(old);
     }
     #[cfg(feature = "diagnostics")]
@@ -1203,6 +1224,40 @@ fn ended(at: u64, gone: Option<Structure>) {
         with(&TOPS, |m| m.remove(&at));
     }
     drop(gone);
+}
+
+/// Drops cached RT snapshots and prunes stale TLAS heap-slot entries on a
+/// frame/settings reset so turning RT off (or switching Fidelity <->
+/// Performance) never leaves BLAS/TLAS VRAM pinned.
+pub(crate) fn on_reset() {
+    let stale_live = LIVE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(stale_live);
+    let entries: Vec<(u64, u64)> = heap_slots()
+        .as_ref()
+        .map(|s| s.by_handle.iter().map(|(&h, &(t, _))| (h, t)).collect())
+        .unwrap_or_default();
+    if entries.is_empty() {
+        return;
+    }
+    let stale: Vec<u64> = entries
+        .into_iter()
+        .filter(|&(h, t)| crate::descriptor::structure_view_at(h) != Some(t))
+        .map(|(h, _)| h)
+        .collect();
+    if stale.is_empty() {
+        return;
+    }
+    let mut retired: Vec<Shown> = Vec::new();
+    if let Some(s) = heap_slots().as_mut() {
+        for h in stale {
+            if let Some((_, Some(old))) = s.by_handle.remove(&h) {
+                retired.push(old);
+            }
+        }
+    }
+    for old in retired {
+        crate::host::retire(old);
+    }
 }
 
 /// The streaming allocator takes back `[at, at + len)` of its arena (`crate::pager`, a block or
@@ -5923,5 +5978,26 @@ mod live_parts_tests {
         // Same AS buffer and no positions copy: single barrier.
         let (targets, len) = pre_copy_uav_targets(1u32, 1, None);
         assert_eq!(&targets[..len], &[1]);
+    }
+
+    #[test]
+    fn on_reset_clears_cached_live_snapshot() {
+        use std::sync::Arc;
+        use super::{Holds, LIVE, Live, on_reset};
+
+        {
+            let mut slot = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = Some((
+                42,
+                Arc::new(Live {
+                    table: Vec::new(),
+                    offsets: Vec::new(),
+                    ranges: Arc::new(Vec::new()),
+                    holds: Arc::new(Holds { buffers: Vec::new(), leases: Vec::new(), spans: Vec::new() }),
+                }),
+            ));
+        }
+        on_reset();
+        assert!(LIVE.lock().unwrap_or_else(|e| e.into_inner()).is_none());
     }
 }

@@ -1704,32 +1704,98 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     }
 }
 
+static REAPER_TX: OnceLock<Option<std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>>> = OnceLock::new();
+
 fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>> {
-    static TX: OnceLock<Option<std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>>> =
-        OnceLock::new();
-    TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<ReleaseEntry>)>(64);
-        std::thread::Builder::new()
-            .name("larp-reaper".into())
-            .spawn(move || {
-                #[cfg(windows)]
-                unsafe {
-                    use windows::Win32::System::Threading::{
-                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-                    };
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                }
-                while let Ok((bytes, batch)) = rx.recv() {
-                    drop(batch);
-                    if bytes != 0 {
-                        REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+    REAPER_TX
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<ReleaseEntry>)>(64);
+            std::thread::Builder::new()
+                .name("larp-reaper".into())
+                .spawn(move || {
+                    #[cfg(windows)]
+                    unsafe {
+                        use windows::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                        };
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                     }
-                }
-            })
-            .ok()
-            .map(|_| tx)
-    })
-    .as_ref()
+                    while let Ok((bytes, batch)) = rx.recv() {
+                        drop(batch);
+                        if bytes != 0 {
+                            REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+                        }
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        })
+        .as_ref()
+}
+
+/// Waits (bounded) for all batches already queued in `larp-reaper` to finish
+/// dropping so COM `Release()` completes before a settings-reset allocation.
+fn flush_reaper() {
+    let Some(Some(tx)) = REAPER_TX.get() else {
+        return;
+    };
+    struct Ping(Option<std::sync::mpsc::SyncSender<()>>);
+    impl Drop for Ping {
+        fn drop(&mut self) {
+            if let Some(done) = self.0.take() {
+                let _ = done.try_send(());
+            }
+        }
+    }
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+    let entry: ReleaseEntry = (0, 0, Box::new(Ping(Some(done_tx))));
+    if tx.send((0, vec![entry])).is_ok() {
+        let _ = done_rx.recv_timeout(std::time::Duration::from_secs(2));
+    }
+}
+
+/// Drops what waited for submissions up to `finished` synchronously on the
+/// caller's thread (never offloading to `larp-reaper`), for settings-reset
+/// VRAM reclaim.
+fn bury_sync(finished: u64) {
+    let done: Vec<(u64, Retired)> = {
+        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        if retired.is_empty() {
+            Vec::new()
+        } else {
+            let (done, keep) = std::mem::take(&mut *retired)
+                .into_iter()
+                .partition(|(at, _)| *at <= finished);
+            *retired = keep;
+            if !done.is_empty() {
+                RETIRED_QUEUED.fetch_sub(done.len(), Ordering::SeqCst);
+            }
+            done
+        }
+    };
+    drop(done);
+    let release_done: Vec<ReleaseEntry> = {
+        let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+        if retired.is_empty() {
+            return;
+        }
+        let (done, keep) = std::mem::take(&mut *retired)
+            .into_iter()
+            .partition(|(at, ..)| *at <= finished);
+        *retired = keep;
+        if !done.is_empty() {
+            RETIRED_QUEUED.fetch_sub(done.len(), Ordering::SeqCst);
+        }
+        done
+    };
+    drop(release_done);
+}
+
+/// Synchronously drops all already-completed retired objects and waits for
+/// any pending `larp-reaper` batches to finish `Release()`.
+pub(crate) fn drain_retired_sync() {
+    bury_sync(finished());
+    flush_reaper();
 }
 
 /// Drops what waited for submissions up to `finished`.
@@ -6244,6 +6310,8 @@ struct Line {
     /// back by the lander ([`lander`]), on no thread a settle or the frame
     /// waits for. Only the relay adds to it, once the card has run them.
     landed: Vec<(std::time::Instant, Vec<crate::list::Detached>, Vec<usize>)>,
+    /// True while [`lander`] is recycling a batch it just popped from `landed`.
+    recycling: bool,
     /// With [`late`]: the bottom-of-pipe writes of the flights being
     /// landed (taken out of `line`, not done yet), for [`late_met`].
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
@@ -6270,6 +6338,7 @@ impl Line {
             settling: false,
             poke: false,
             landed: Vec::new(),
+            recycling: false,
             in_hand: Vec::new(),
         }
     }
@@ -7460,6 +7529,55 @@ pub(crate) fn settle_now(why: usize) {
     host.settle(&mut submitted, why);
 }
 
+thread_local! {
+    /// True while this thread holds `Host::submitted` inside `Host::submit`.
+    static IN_SUBMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct InSubmitGuard(bool);
+impl InSubmitGuard {
+    fn enter() -> Self {
+        Self(IN_SUBMIT.with(|c| c.replace(true)))
+    }
+}
+impl Drop for InSubmitGuard {
+    fn drop(&mut self) {
+        IN_SUBMIT.with(|c| c.set(self.0));
+    }
+}
+
+/// Whether the calling thread is currently inside `Host::submit` holding
+/// `Host::submitted` (so calling `settle_now` would self-deadlock).
+pub(crate) fn in_submit() -> bool {
+    IN_SUBMIT.with(|c| c.get())
+}
+
+/// Settles all in-flight GPU work, waits (bounded) for [`lander`] to finish
+/// recycling landed `HostList`s (which hold COM refs to render targets and
+/// alias-pool heaps), and synchronously drops all retired/reaper COM objects.
+/// Never call while holding `Host::submitted`.
+pub(crate) fn settle_and_drain() {
+    if host_if_initialized().is_none() || in_submit() {
+        return;
+    }
+    settle_now(WHY_SYNC);
+    if late() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut line = line();
+        while !line.landed.is_empty() || line.recycling {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            let (next, timed_out) = LINE_LANDED.wait_timeout(line, rem).unwrap_or_else(|e| e.into_inner());
+            line = next;
+            if timed_out.timed_out() {
+                break;
+            }
+        }
+    }
+    drain_retired_sync();
+}
+
 /// [`settle_now`] for a fence the title blocks on.
 pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
@@ -7508,6 +7626,7 @@ fn lander() {
                 let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
                 line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
             }
+            line.recycling = true;
             std::mem::take(&mut line.landed)
         };
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Land);
@@ -7515,6 +7634,11 @@ fn lander() {
             crate::list::recycle(lists, &order);
             LAND_STATS[1].fetch_max(at.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
+        {
+            let mut line = line();
+            line.recycling = false;
+        }
+        LINE_LANDED.notify_all();
     }
 }
 
@@ -11323,6 +11447,7 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let _in_submit = InSubmitGuard::enter();
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
@@ -15220,6 +15345,10 @@ struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
+    /// Last target `(width, height, format)` whose `ResizeBuffers` failed and
+    /// when it failed, to avoid hammering `settle_and_drain` + `ResizeBuffers`
+    /// every frame if DXGI temporarily rejects a resize.
+    resize_failed: Option<(u32, u32, DXGI_FORMAT, std::time::Instant)>,
 }
 
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
@@ -17923,8 +18052,15 @@ impl Host {
         }
         let p = presenter.as_mut()?;
         if (p.width, p.height, p.format) != (width, height, format) {
-            // Presents sent ahead hold back buffers until they have run.
-            settle_now(WHY_SYNC);
+            let retry_blocked = p.resize_failed.is_some_and(|(w, h, f, at)| {
+                (w, h, f) == (width, height, format) && at.elapsed() < std::time::Duration::from_secs(1)
+            });
+            if retry_blocked {
+                return None;
+            }
+            // Presents sent ahead hold back buffers until they have run, and
+            // lander/reaper may still hold COM refs until drained.
+            settle_and_drain();
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
@@ -17935,6 +18071,7 @@ impl Host {
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
+                    p.resize_failed = None;
                     OUTPUT_SIZE.store(
                         u64::from(width) << 32 | u64::from(height),
                         Ordering::Relaxed,
@@ -17950,7 +18087,8 @@ impl Host {
                     self.log_video_memory("right after the swap chain's buffers were made again");
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, width, height, "swap chain: not resized");
+                    p.resize_failed = Some((width, height, format, std::time::Instant::now()));
+                    tracing::warn!(error = %e, width, height, "swap chain: not resized (retrying after 1s)");
                     return None;
                 }
             }
@@ -18269,6 +18407,7 @@ impl Host {
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
+                resize_failed: None,
             })
         }
     }
@@ -21128,5 +21267,22 @@ mod graphics_queue_lock_tests {
         }
         assert_eq!(overlap.load(Ordering::Relaxed), 0);
         assert_eq!(compute_done.load(Ordering::Relaxed), 2000);
+    }
+
+    #[test]
+    fn in_submit_guard_tracks_nesting_and_restores_on_drop() {
+        use super::{InSubmitGuard, in_submit};
+
+        assert!(!in_submit());
+        {
+            let _outer = InSubmitGuard::enter();
+            assert!(in_submit());
+            {
+                let _inner = InSubmitGuard::enter();
+                assert!(in_submit());
+            }
+            assert!(in_submit());
+        }
+        assert!(!in_submit());
     }
 }

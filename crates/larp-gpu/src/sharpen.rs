@@ -60,11 +60,30 @@ use crate::host::HostList;
 
 /// The strength asked for, 0 (off) to 1, as an `f32`'s bits.
 static ASKED: AtomicU32 = AtomicU32::new(0);
+/// Lock-free mirror of whether `Pass::copy` currently holds a texture.
+static HAS_COPY: AtomicBool = AtomicBool::new(false);
 
 /// Asks for a strength, 0 (off) to 1; taken at the next dispatch.
 pub fn ask(strength: f64) {
     let s = if strength.is_finite() { strength.clamp(0.0, 1.0) as f32 } else { 0.0 };
     ASKED.store(s.to_bits(), Relaxed);
+    if s <= 0.0 {
+        release_copy();
+    }
+}
+
+/// Releases the full-res sharpening copy texture when sharpening is disabled.
+pub(crate) fn release_copy() {
+    if !HAS_COPY.load(Relaxed) {
+        return;
+    }
+    if let Some(Some(pass)) = PASS.get() {
+        let old = pass.copy.lock().unwrap_or_else(|e| e.into_inner()).take();
+        HAS_COPY.store(false, Relaxed);
+        if let Some(old) = old {
+            crate::host::retire(old);
+        }
+    }
 }
 
 /// The strength asked for, 0 (off) to 1.
@@ -213,8 +232,9 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
+static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| Pass::new(device).map_err(|e| give_up(format!("its heap or root signature ({e})"))).ok())
         .as_ref()
 }
@@ -327,6 +347,12 @@ impl Pass {
                 return Some(c.clone());
             }
         }
+        // Retire the previous size/format copy BEFORE allocating the new one
+        // so resolution/HDR changes do not peak at 2x sharpening VRAM.
+        if let Some(old) = copy.take() {
+            HAS_COPY.store(false, Relaxed);
+            crate::host::retire(old);
+        }
         if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1 {
             give_up(format!("the output is no plain 2D texture ({desc:?})"));
             return None;
@@ -374,6 +400,7 @@ impl Pass {
             "sharpening: NVIDIA Image Scaling on DLSS's picture; a copy of the output made for its size and format"
         );
         *copy = Some(made.clone());
+        HAS_COPY.store(true, Relaxed);
         Some(made)
     }
 }
@@ -402,6 +429,9 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     HDR.store(hdr, Relaxed);
     let strength = strength();
     if strength <= 0.0 || GIVEN_UP.get().is_some() {
+        if strength <= 0.0 {
+            release_copy();
+        }
         return;
     }
     // SAFETY: the host texture of the title's output, alive while the

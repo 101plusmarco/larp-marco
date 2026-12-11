@@ -1192,15 +1192,17 @@ pub(crate) fn log_pool(textures: &[(usize, usize, u64)], all: &[(usize, usize, u
 /// a part of a reservation the title placed itself), cut out of the pool's
 /// ranges: the pool that held those addresses was given back. Taken buffers
 /// lie in the write-combined heap, which is never given back.
-fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_placed: bool) {
+fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_placed: bool) -> bool {
     if title_placed && (kind, flags, protect) != POOL {
-        return;
+        return false;
     }
     let mut owned = OWNED.write();
     let end = base.saturating_add(len);
     let mut changed = false;
+    let mut pool_replaced = false;
     if (kind, flags, protect) == POOL {
-        POOL_PLACEMENTS.fetch_add(1, Relaxed);
+        let prev = POOL_PLACEMENTS.fetch_add(1, Relaxed);
+        pool_replaced = prev > 0;
         let held = owned.map.range(..=base).next_back().is_some_and(|(_, v)| end <= v.0);
         if !held {
             // One pool at a time: the title releases the whole pool before
@@ -1248,6 +1250,7 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
         owned.recompute_bounds();
         OWNED.fast.publish(&owned);
     }
+    pool_replaced
 }
 
 /// Rebuilds `snapshot` from `regions` for [`in_execute_read`].
@@ -1312,25 +1315,30 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
         return;
     }
     RESERVED.fetch_add(1, Relaxed);
-    own(base, len, kind, flags, protect, title_placed);
+    let pool_replaced = own(base, len, kind, flags, protect, title_placed);
     wc_heap(base, len, kind, flags, protect);
     coherent(base, len, protect);
     committed_heap(base, len, kind, flags, protect);
-    let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
-    if let Some(r) = regions.iter_mut().find(|r| r.base == base && r.len == len) {
-        (r.kind, r.flags, r.protect) = (kind, flags, protect);
-    } else {
-        regions.push(Region {
-            base,
-            len,
-            kind,
-            flags,
-            protect,
-            counts: [const { AtomicU64::new(0) }; COUNTS],
-        });
+    {
+        let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = regions.iter_mut().find(|r| r.base == base && r.len == len) {
+            (r.kind, r.flags, r.protect) = (kind, flags, protect);
+        } else {
+            regions.push(Region {
+                base,
+                len,
+                kind,
+                flags,
+                protect,
+                counts: [const { AtomicU64::new(0) }; COUNTS],
+            });
+        }
+        publish_exec_read(&EXEC_READ_FAST, &regions);
+        publish_graphics_heap(&GRAPHICS_HEAP_FAST, &regions);
     }
-    publish_exec_read(&EXEC_READ_FAST, &regions);
-    publish_graphics_heap(&GRAPHICS_HEAP_FAST, &regions);
+    if pool_replaced {
+        crate::reclaim_for_reset();
+    }
 }
 
 fn smallest(regions: &[Region], at: usize) -> Option<&Region> {

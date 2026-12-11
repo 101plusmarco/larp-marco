@@ -233,6 +233,11 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
     let size = [desc.Width as u32, desc.Height];
     let mut slot = lock(&HUD_TEXTURES);
     if slot.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
+        // Retire the previous set of 4 full-res textures BEFORE allocating the
+        // new set so resolution/format changes do not double-allocate VRAM.
+        if let Some(old) = slot.take() {
+            crate::host::retire(old);
+        }
         let mut ours = desc;
         ours.Format = format;
         ours.Flags = D3D12_RESOURCE_FLAG_NONE;
@@ -332,4 +337,40 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
         );
     }
     first.map(|c| c.texture)
+}
+
+/// Releases the 4 full-res hudless textures and any queued copies (called when
+/// frame generation is switched off or before a swap-chain resize).
+pub(crate) fn clear() {
+    let old_textures = lock(&HUD_TEXTURES).take();
+    let old_pending = std::mem::take(&mut *lock(&HUD_PENDING));
+    let old_submitted = {
+        let mut s = lock(&HUD_SUBMITTED);
+        HUD_HAS_SUBMITTED.store(false, Ordering::Release);
+        std::mem::take(&mut *s)
+    };
+    if let Some(t) = old_textures {
+        crate::host::retire(t);
+    }
+    if !old_pending.is_empty() {
+        crate::host::retire(old_pending);
+    }
+    if !old_submitted.is_empty() {
+        crate::host::retire(old_submitted);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_resets_submitted_flag_and_empties_queues() {
+        HUD_HAS_SUBMITTED.store(true, Ordering::Release);
+        clear();
+        assert!(!HUD_HAS_SUBMITTED.load(Ordering::Acquire));
+        assert!(lock(&HUD_TEXTURES).is_none());
+        assert!(lock(&HUD_PENDING).is_empty());
+        assert!(lock(&HUD_SUBMITTED).is_empty());
+    }
 }

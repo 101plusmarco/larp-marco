@@ -298,6 +298,7 @@ pub(crate) fn on() -> bool {
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     crate::slotfree::frame_reset();
+    crate::reclaim_for_reset();
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
@@ -1706,6 +1707,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 (None, slot.take())
             } else {
                 made_here = true;
+                // Release the context's share of the superseded feature BEFORE
+                // allocating the new one so old and new NGX features do not
+                // double-allocate VRAM simultaneously during resolution/preset
+                // changes. Any in-flight list still holds its own `Arc` share.
+                let old = slot.take();
+                drop(old);
                 crate::cardzones::own(list, CARD_UPSCALING);
                 let made = {
                     let _held = lock();
@@ -1713,8 +1720,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 };
                 *refused = made.is_none().then_some(asked);
                 let feature = made.map(Arc::new);
-                let old = std::mem::replace(&mut *slot, feature.clone());
-                (feature, old)
+                *slot = feature.clone();
+                (feature, None)
             }
         };
         // The context's share of a feature replaced goes outside the lock.
