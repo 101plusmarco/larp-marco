@@ -1012,10 +1012,12 @@ struct Workers {
 /// The jobs of one call of [`wide`] not yet taken: the call's number and
 /// the jobs.
 struct WideBatch {
+    #[cfg(feature = "diagnostics")]
     id: u64,
     jobs: std::collections::VecDeque<Job>,
 }
 
+#[cfg(feature = "diagnostics")]
 thread_local! {
     /// This thread's calls of [`wide`] are counted apart ([`wide_behind`]).
     static WIDE_BEHIND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1024,6 +1026,7 @@ thread_local! {
 /// The calling thread's calls of [`wide`] are counted apart from the
 /// submitting side's ([`WIDE_POOL`]: the thread that lands flights).
 pub(crate) fn wide_behind() {
+    #[cfg(feature = "diagnostics")]
     WIDE_BEHIND.with(|b| b.set(true));
 }
 
@@ -1032,6 +1035,7 @@ pub(crate) fn wide_behind() {
 /// time those callers waited for the kept threads after their own jobs;
 /// the same for calls from behind ([`wide_behind`]); jobs of another call
 /// run by a caller.
+#[cfg(feature = "diagnostics")]
 static WIDE_POOL: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// [`WIDE_POOL`], taken.
@@ -1091,12 +1095,21 @@ fn wide(jobs: Vec<Job>) {
         }
         return;
     }
-    static CALLS: AtomicU64 = AtomicU64::new(0);
-    let id = CALLS.fetch_add(1, Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    let id = {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        CALLS.fetch_add(1, Ordering::Relaxed)
+    };
+    #[cfg(feature = "diagnostics")]
     let behind = WIDE_BEHIND.with(|b| b.get());
+    #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     let workers = workers();
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    let left = Arc::new((
+        std::sync::atomic::AtomicUsize::new(jobs.len()),
+        Mutex::new(()),
+        std::sync::Condvar::new(),
+    ));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let jobs = jobs
@@ -1105,23 +1118,27 @@ fn wide(jobs: Vec<Job>) {
                 let left = left.clone();
                 Box::new(move || {
                     job();
-                    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                    *n -= 1;
-                    if *n == 0 {
-                        left.1.notify_all();
+                    if left.0.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        let _guard = left.1.lock().unwrap_or_else(|e| e.into_inner());
+                        left.2.notify_all();
                     }
                 }) as Job
             })
             .collect();
-        queue.push(WideBatch { id, jobs });
+        queue.push(WideBatch {
+            #[cfg(feature = "diagnostics")]
+            id,
+            jobs,
+        });
     }
     workers.more.notify_all();
     loop {
         let job = {
             let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-            // Whatever is at the head of the line.
+            #[cfg(feature = "diagnostics")]
             let foreign = queue.iter().position(|b| !b.jobs.is_empty()).is_some_and(|i| queue[i].id != id);
             let job = next_job(&mut queue);
+            #[cfg(feature = "diagnostics")]
             if foreign && job.is_some() {
                 WIDE_POOL[6].fetch_add(1, Ordering::Relaxed);
             }
@@ -1135,17 +1152,22 @@ fn wide(jobs: Vec<Job>) {
             None => break,
         }
     }
+    #[cfg(feature = "diagnostics")]
     let ran = started.elapsed();
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    let _noted = crate::stall::doing(crate::stall::Doing::WideWait, *n as u64);
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+    if left.0.load(Ordering::Acquire) > 0 {
+        let mut guard = left.1.lock().unwrap_or_else(|e| e.into_inner());
+        let _noted = crate::stall::doing(crate::stall::Doing::WideWait, left.0.load(Ordering::Relaxed) as u64);
+        while left.0.load(Ordering::Acquire) > 0 {
+            guard = left.2.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
     }
-    drop(n);
-    let at = if behind { 3 } else { 0 };
-    WIDE_POOL[at].fetch_add(1, Ordering::Relaxed);
-    WIDE_POOL[at + 1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-    WIDE_POOL[at + 2].fetch_add(started.elapsed().saturating_sub(ran).as_micros() as u64, Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    {
+        let at = if behind { 3 } else { 0 };
+        WIDE_POOL[at].fetch_add(1, Ordering::Relaxed);
+        WIDE_POOL[at + 1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        WIDE_POOL[at + 2].fetch_add(started.elapsed().saturating_sub(ran).as_micros() as u64, Ordering::Relaxed);
+    }
 }
 
 /// [`wide`], for the host's own work on host copies (a submission's

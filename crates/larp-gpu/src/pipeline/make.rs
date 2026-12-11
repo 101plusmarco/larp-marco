@@ -1945,13 +1945,20 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 /// list named the batch ([`listed`]) the queue is empty by then, and this
 /// returns at once; in a first run the title stands on its loading screen
 /// until the batch is made, the count at the top ([`progress`]).
+/// Signalled when [`WAITING`] reaches 0 so [`wait_until_all_made`] wakes immediately.
+static DRAINED: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+
 pub fn wait_until_all_made() {
     let began = Instant::now();
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
-    while WAITING.load(Ordering::Relaxed) > 0 {
-        std::thread::sleep(Duration::from_millis(50));
+    {
+        let (lock, cv) = &DRAINED;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while WAITING.load(Ordering::Acquire) > 0 {
+            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
     }
     AT_PHASES.store(false, Ordering::Relaxed);
     PHASES_DONE.store(true, Ordering::Relaxed);
@@ -1975,7 +1982,10 @@ static FINISHED: AtomicU64 = AtomicU64::new(0);
 /// One left the queue made.
 fn finished() {
     FINISHED.fetch_add(1, Ordering::Relaxed);
-    if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+    if WAITING.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let _guard = DRAINED.0.lock().unwrap_or_else(|e| e.into_inner());
+        DRAINED.1.notify_all();
+        drop(_guard);
         say_drained();
     }
 }

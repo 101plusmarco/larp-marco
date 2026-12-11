@@ -742,6 +742,7 @@ const P_BOUND_HOST: usize = 0;
 const P_BOUND_EMPTY: usize = 1;
 const P_DROPPED: usize = 2;
 const P_WALKS_BOUND: usize = 3;
+#[cfg(feature = "diagnostics")]
 static P: [[AtomicU64; 4]; larp_shader::emit::sites::PROGRAMS] =
     [const { [const { AtomicU64::new(0) }; 4] }; larp_shader::emit::sites::PROGRAMS];
 
@@ -754,12 +755,12 @@ static DECLARED: Mutex<Vec<(String, [u64; 3])>> = Mutex::new(Vec::new());
 /// Counts `what` for the program with this hash (as logs name it): in [`P`] if it is in the
 /// table, else (diagnostics builds) in [`DECLARED`]: a structure slot outside the table is
 /// one a replacement declares.
+#[cfg(feature = "diagnostics")]
 fn count(hash: &str, what: usize) {
     if let Some(k) = u64::from_str_radix(hash, 16).ok().and_then(larp_shader::emit::sites::program) {
         P[k][what].fetch_add(1, Ordering::Relaxed);
         return;
     }
-    #[cfg(feature = "diagnostics")]
     if what < 3 {
         let mut d = DECLARED.lock().unwrap_or_else(|e| e.into_inner());
         match d.iter_mut().find(|e| e.0 == hash) {
@@ -772,6 +773,10 @@ fn count(hash: &str, what: usize) {
         }
     }
 }
+
+#[cfg(not(feature = "diagnostics"))]
+#[inline]
+fn count(_hash: &str, _what: usize) {}
 /// Bytes of the layer's own scratch (a rehydrate call's builds) of one call, the most.
 static SCRATCH_MOST: AtomicU64 = AtomicU64::new(0);
 

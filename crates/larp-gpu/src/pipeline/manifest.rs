@@ -168,7 +168,7 @@ struct Loaded {
     mode: Mode,
     path: PathBuf,
     identity: [u8; IDENTITY],
-    state: Mutex<State>,
+    state: std::sync::RwLock<State>,
 }
 
 struct State {
@@ -181,8 +181,12 @@ static MANIFEST: OnceLock<Loaded> = OnceLock::new();
 /// One save at a time, in the order their contents were taken.
 static FLUSHING: Mutex<()> = Mutex::new(());
 
-fn state(loaded: &Loaded) -> std::sync::MutexGuard<'_, State> {
-    loaded.state.lock().unwrap_or_else(|e| e.into_inner())
+fn state_read(loaded: &Loaded) -> std::sync::RwLockReadGuard<'_, State> {
+    loaded.state.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn state_write(loaded: &Loaded) -> std::sync::RwLockWriteGuard<'_, State> {
+    loaded.state.write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Reads the manifest of this build, if it is on (`make::listed`, before
@@ -216,7 +220,7 @@ pub(crate) fn load() {
         }
     };
     let count = entries.len();
-    let loaded = Loaded { mode, path, identity, state: Mutex::new(State { entries, dirty: false }) };
+    let loaded = Loaded { mode, path, identity, state: std::sync::RwLock::new(State { entries, dirty: false }) };
     if MANIFEST.set(loaded).is_err() {
         return;
     }
@@ -245,7 +249,7 @@ pub(crate) fn mode() -> Mode {
 pub(crate) fn expected(key: &str) -> Option<String> {
     let loaded = MANIFEST.get()?;
     let key = hex16(key)?;
-    let name = *state(loaded).entries.get(&key)?;
+    let name = *state_read(loaded).entries.get(&key)?;
     Some(to_hex(&name))
 }
 
@@ -257,7 +261,7 @@ pub(crate) fn expected(key: &str) -> Option<String> {
 /// and would pass the pipeline over for an older one of another name.
 pub(crate) fn note(key: &str, name: Option<String>, run_own: bool) {
     let Some(loaded) = MANIFEST.get() else { return };
-    let mut state = state(loaded);
+    let mut state = state_write(loaded);
     if described_into(&mut state.entries, key, name.as_deref(), run_own) {
         state.dirty = true;
     }
@@ -280,7 +284,7 @@ fn note_into(entries: &mut Entries, key: &str, name: &str) -> bool {
 /// Drops the entry of the title pipeline with `key`.
 pub(crate) fn forget(key: &str) {
     let (Some(loaded), Some(key)) = (MANIFEST.get(), hex16(key)) else { return };
-    let mut state = state(loaded);
+    let mut state = state_write(loaded);
     if state.entries.remove(&key).is_some() {
         state.dirty = true;
     }
@@ -311,7 +315,7 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
     let loaded = MANIFEST.get()?;
     let _one = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
     let entries: Vec<([u8; 16], [u8; 16])> = {
-        let mut state = state(loaded);
+        let mut state = state_write(loaded);
         if !state.dirty {
             return None;
         }
@@ -331,7 +335,7 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
             Some(Ok(count))
         }
         Err(e) => {
-            state(loaded).dirty = true;
+            state_write(loaded).dirty = true;
             Some(Err(e))
         }
     }

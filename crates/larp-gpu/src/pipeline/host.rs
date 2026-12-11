@@ -1591,6 +1591,72 @@ pub(crate) fn denied_stages(visible: &[D3D12_SHADER_VISIBILITY]) -> D3D12_ROOT_S
     deny
 }
 
+fn root_desc_key(
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    flags: D3D12_ROOT_SIGNATURE_FLAGS,
+) -> Vec<u8> {
+    let mut key = Vec::with_capacity(12 + params.len() * 24 + samplers.len() * 52);
+    key.extend_from_slice(&flags.0.to_le_bytes());
+    key.extend_from_slice(&(params.len() as u32).to_le_bytes());
+    key.extend_from_slice(&(samplers.len() as u32).to_le_bytes());
+    for p in params {
+        key.extend_from_slice(&p.ParameterType.0.to_le_bytes());
+        key.extend_from_slice(&p.ShaderVisibility.0.to_le_bytes());
+        // SAFETY: union arm matches `p.ParameterType` as constructed above.
+        unsafe {
+            match p.ParameterType {
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => {
+                    let c = p.Anonymous.Constants;
+                    key.extend_from_slice(&c.ShaderRegister.to_le_bytes());
+                    key.extend_from_slice(&c.RegisterSpace.to_le_bytes());
+                    key.extend_from_slice(&c.Num32BitValues.to_le_bytes());
+                }
+                D3D12_ROOT_PARAMETER_TYPE_CBV
+                | D3D12_ROOT_PARAMETER_TYPE_SRV
+                | D3D12_ROOT_PARAMETER_TYPE_UAV => {
+                    let d = p.Anonymous.Descriptor;
+                    key.extend_from_slice(&d.ShaderRegister.to_le_bytes());
+                    key.extend_from_slice(&d.RegisterSpace.to_le_bytes());
+                    key.extend_from_slice(&d.Flags.0.to_le_bytes());
+                }
+                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
+                    let t = p.Anonymous.DescriptorTable;
+                    key.extend_from_slice(&t.NumDescriptorRanges.to_le_bytes());
+                    if t.NumDescriptorRanges > 0 && !t.pDescriptorRanges.is_null() {
+                        let ranges = std::slice::from_raw_parts(t.pDescriptorRanges, t.NumDescriptorRanges as usize);
+                        for r in ranges {
+                            key.extend_from_slice(&r.RangeType.0.to_le_bytes());
+                            key.extend_from_slice(&r.NumDescriptors.to_le_bytes());
+                            key.extend_from_slice(&r.BaseShaderRegister.to_le_bytes());
+                            key.extend_from_slice(&r.RegisterSpace.to_le_bytes());
+                            key.extend_from_slice(&r.Flags.0.to_le_bytes());
+                            key.extend_from_slice(&r.OffsetInDescriptorsFromTableStart.to_le_bytes());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for s in samplers {
+        key.extend_from_slice(&s.Filter.0.to_le_bytes());
+        key.extend_from_slice(&s.AddressU.0.to_le_bytes());
+        key.extend_from_slice(&s.AddressV.0.to_le_bytes());
+        key.extend_from_slice(&s.AddressW.0.to_le_bytes());
+        key.extend_from_slice(&s.MipLODBias.to_bits().to_le_bytes());
+        key.extend_from_slice(&s.MaxAnisotropy.to_le_bytes());
+        key.extend_from_slice(&s.ComparisonFunc.0.to_le_bytes());
+        key.extend_from_slice(&s.BorderColor.0.to_le_bytes());
+        key.extend_from_slice(&s.MinLOD.to_bits().to_le_bytes());
+        key.extend_from_slice(&s.MaxLOD.to_bits().to_le_bytes());
+        key.extend_from_slice(&s.ShaderRegister.to_le_bytes());
+        key.extend_from_slice(&s.RegisterSpace.to_le_bytes());
+        key.extend_from_slice(&s.ShaderVisibility.0.to_le_bytes());
+    }
+    key
+}
+
 fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
@@ -1598,11 +1664,28 @@ fn root_signature(
     compute: bool,
     deny: D3D12_ROOT_SIGNATURE_FLAGS,
 ) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+    use windows::core::Interface;
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
         D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
     };
+    let flags = input
+        | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+        | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
+        | deny;
+    type DescCache = HashMap<usize, HashMap<Vec<u8>, (SharedRoot, std::sync::Arc<[u8]>)>>;
+    static BY_DESC: LazyLock<RwLock<DescCache>> = LazyLock::new(Default::default);
+    let raw = device.as_raw() as usize;
+    let desc_key = root_desc_key(params, samplers, flags);
+    if let Some((root, blob)) = BY_DESC
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&raw)
+        .and_then(|roots| roots.get(&desc_key))
+    {
+        return Ok((root.0.clone(), blob.to_vec()));
+    }
     let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
         Version: windows::Win32::Graphics::Direct3D12::D3D_ROOT_SIGNATURE_VERSION_1_1,
         Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
@@ -1611,10 +1694,7 @@ fn root_signature(
                 pParameters: params.as_ptr(),
                 NumStaticSamplers: samplers.len() as u32,
                 pStaticSamplers: samplers.as_ptr(),
-                Flags: input
-                    | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
-                    | deny,
+                Flags: flags,
             },
         },
     };
@@ -1636,7 +1716,16 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((cached_root(device, bytes)?, bytes.to_vec()))
+        let root = cached_root(device, bytes)?;
+        let shared_bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(bytes);
+        BY_DESC
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(raw)
+            .or_default()
+            .entry(desc_key)
+            .or_insert_with(|| (SharedRoot(root.clone()), std::sync::Arc::clone(&shared_bytes)));
+        Ok((root, bytes.to_vec()))
     }
 }
 

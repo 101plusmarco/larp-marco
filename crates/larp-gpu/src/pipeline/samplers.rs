@@ -135,8 +135,15 @@ struct Made {
 // SAFETY: D3D12 objects are free-threaded; these are only held.
 unsafe impl Send for Made {}
 
+/// Immutable prefix placed at [`prime`] plus mutex-guarded overflow for any
+/// unlisted sampler. Almost every pipeline hits the lock-free `primed` path.
+struct Primed {
+    primed: Box<[Words]>,
+    extra: Mutex<Made>,
+}
+
 /// Set by [`prime`] where the order matters (NVIDIA, native Windows).
-static MADE: OnceLock<Mutex<Made>> = OnceLock::new();
+static MADE: OnceLock<Primed> = OnceLock::new();
 
 /// Makes the title's samplers in their order, up to the first one the
 /// driver refuses, and keeps those placed ([`List::prime`]). Called right
@@ -156,10 +163,14 @@ pub(crate) fn prime(device: &ID3D12Device) {
             "static samplers: made first, in a fixed order (NVIDIA)"
         ),
     }
-    let _ = MADE.set(Mutex::new(Made {
-        list,
-        _roots: roots,
-    }));
+    let primed: Box<[Words]> = list.samplers[..list.placed].into();
+    let _ = MADE.set(Primed {
+        primed,
+        extra: Mutex::new(Made {
+            list,
+            _roots: roots,
+        }),
+    });
 }
 
 /// What the name of a blob takes besides its root signature: the places of
@@ -171,11 +182,26 @@ pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u
     let Some(made) = MADE.get().filter(|_| !samplers.is_empty()) else {
         return Vec::new();
     };
-    let mut made = made.lock().unwrap_or_else(|e| e.into_inner());
+    // Fast lock-free path when every sampler is among the primed prefix.
+    let mut fast = Vec::with_capacity(samplers.len());
+    let mut all_primed = true;
+    for s in samplers {
+        let w = words(s);
+        if let Some(place) = made.primed.iter().position(|m| *m == w) {
+            fast.push((place as u32, None));
+        } else {
+            all_primed = false;
+            break;
+        }
+    }
+    if all_primed {
+        return encode(&fast);
+    }
+    let mut extra = made.extra.lock().unwrap_or_else(|e| e.into_inner());
     let Made {
         list,
         _roots: roots,
-    } = &mut *made;
+    } = &mut *extra;
     places_in(
         list,
         samplers,
@@ -253,7 +279,8 @@ pub(crate) fn identity() -> Vec<u8> {
     let Some(made) = MADE.get() else {
         return b"unordered".to_vec();
     };
-    made.lock()
+    made.extra
+        .lock()
         .unwrap_or_else(|e| e.into_inner())
         .list
         .identity()
