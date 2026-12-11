@@ -178,35 +178,42 @@ impl HeapRefusal {
 
 /// Zeroed host memory and its device address.
 fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u32), HeapRefusal> {
-    let mut heap = lock(&HEAP);
-    let fit = Layout::from_size_align(size.max(1), align.max(16))
-        .ok()
-        .and_then(|layout| {
-            let apu = heap.take(u32::try_from(layout.size()).ok()?, align as u32)?;
-            Some((layout, apu))
-        });
+    let fit = {
+        let mut heap = lock(&HEAP);
+        Layout::from_size_align(size.max(1), align.max(16))
+            .ok()
+            .and_then(|layout| {
+                let apu = heap.take(u32::try_from(layout.size()).ok()?, align as u32)?;
+                Some((layout, apu))
+            })
+    };
     let Some((layout, apu)) = fit else {
         return Err(HeapRefusal::NoDeviceRange { size, align });
     };
+    // Perform allocation and page locking outside `HEAP` so large APU allocations
+    // never stall the XMA decoder thread.
     // SAFETY: non-zero size.
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
     if ptr.is_null() {
-        heap.give_back(apu, apu + layout.size() as u32);
+        lock(&HEAP).give_back(apu, apu + layout.size() as u32);
         return Err(HeapRefusal::HostAllocator {
             len_bytes: layout.size(),
         });
     }
     let locked = lock_audio_pages(ptr, layout.size());
-    heap.blocks.insert(
-        ptr as usize,
-        Block {
-            size,
-            apu,
-            backing: Arc::new(Backing { ptr, layout, locked }),
-            non_cached,
-        },
-    );
-    heap.by_apu.insert(apu, ptr as usize);
+    {
+        let mut heap = lock(&HEAP);
+        heap.blocks.insert(
+            ptr as usize,
+            Block {
+                size,
+                apu,
+                backing: Arc::new(Backing { ptr, layout, locked }),
+                non_cached,
+            },
+        );
+        heap.by_apu.insert(apu, ptr as usize);
+    }
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.
     if size >= 32 << 20 {

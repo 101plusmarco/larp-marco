@@ -293,6 +293,8 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     file: std::fs::File,
+    /// Cached byte length of this read-only file so reads avoid a metadata syscall each time.
+    file_len: Option<u64>,
     /// Handles the workers read through, reopened from `file` and given
     /// back after each read. A synchronous handle runs one read at a time,
     /// so workers sharing `file` would wait for each other's reads.
@@ -310,7 +312,8 @@ impl File {
     /// `seeks`: whether the drive under `file` pays for seeks (`None`: the
     /// host can't tell). Reads go side by side only where it's known not to.
     fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
-        File { file, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(seeks != Some(false)), id }
+        let file_len = file.metadata().ok().map(|m| m.len());
+        File { file, file_len, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(seeks != Some(false)), id }
     }
 
     /// A handle of its own for one read: a returned one, else `file`
@@ -1307,7 +1310,13 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // faults into the guard like the title's own writes.
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
-        let bytes = if options & MEMORY_SOURCE == 0 {
+        // Direct-buffer destinations (`Destination::Buffer`) are our own unguarded
+        // mip buffers, so file reads can land directly without a bounce copy.
+        let needs_bounce = options & MEMORY_SOURCE == 0 && matches!(into, Some(Destination::Title));
+        if options & MEMORY_SOURCE == 0 && !needs_bounce {
+            check_file_range(request).map_err(|hr| fail(hr, "reading the plain source"))?;
+        }
+        let bytes = if needs_bounce {
             Some(read_file_bytes(request).map_err(|hr| fail(hr, "reading the plain source"))?)
         } else { None };
         return stats::timed(Phase::Write, || {
@@ -1478,6 +1487,26 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
+fn check_file_range(request: &Request) -> Result<(), HRESULT> {
+    if request.source_size == 0 {
+        return Ok(());
+    }
+    // SAFETY: a file object we created; the title keeps it open.
+    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let file_len = match state.file_len {
+        Some(len) => len,
+        None => state.file.metadata().map_err(|error| from_win32(&error))?.len(),
+    };
+    if request
+        .offset
+        .checked_add(u64::from(request.source_size))
+        .is_none_or(|end| end > file_len)
+    {
+        return Err(END_OF_FILE);
+    }
+    Ok(())
+}
+
 /// Reads `request.source`'s file for `source_size` bytes at `offset`.
 ///
 /// The range is checked against the file's length first: a request past the
@@ -1488,16 +1517,7 @@ fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
     if size == 0 {
         return Ok(Vec::new());
     }
-    // SAFETY: a file object we created; the title keeps it open.
-    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
-    let file_len = state.file.metadata().map_err(|error| from_win32(&error))?.len();
-    if request
-        .offset
-        .checked_add(u64::from(request.source_size))
-        .is_none_or(|end| end > file_len)
-    {
-        return Err(END_OF_FILE);
-    }
+    check_file_range(request)?;
     let mut bytes = vec![0; size];
     read_into(request, &mut bytes)?;
     Ok(bytes)
@@ -1698,6 +1718,7 @@ mod queue_tests {
         std::fs::write(&path, &bytes).unwrap();
         let state = File {
             file: std::fs::File::open(&path).unwrap(),
+            file_len: Some(bytes.len() as u64),
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id: None,
@@ -1778,6 +1799,7 @@ mod queue_tests {
         std::fs::write(&path, &bytes).unwrap();
         let state = File {
             file: std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap(),
+            file_len: Some(bytes.len() as u64),
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id: None,

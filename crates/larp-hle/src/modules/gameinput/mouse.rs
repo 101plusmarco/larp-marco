@@ -3665,10 +3665,17 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
     let mb = polled_mouse_buttons(captured);
 
-    // Where the player sits, read only when a seat feature is on.
+    // Where the player sits, read at most once when any seat/weapon feature needs it.
     let force_on_foot = FORCE_ON_FOOT_MODE.load(Ordering::Relaxed);
-    let seat = if !force_on_foot && (crate::vehicle::keyboard_driving() || cfg.flight.any()) {
-        crate::vehicle::seat()
+    let weapon_extras = LMB_MELEE.load(Ordering::Relaxed) || ads_multiplier() != 1.0;
+    let needs_seat = !force_on_foot && (crate::vehicle::keyboard_driving() || cfg.flight.any());
+    let actual_seat = if needs_seat || weapon_extras {
+        Some(crate::vehicle::seat())
+    } else {
+        None
+    };
+    let seat = if needs_seat {
+        actual_seat.unwrap_or(crate::vehicle::Seat::None)
     } else {
         crate::vehicle::Seat::None
     };
@@ -3759,8 +3766,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
     // Weapon-aware extras (off unless asked): unarmed LMB melee, and the
     // aiming sensitivity. The weapon is read only when one of them is on.
-    let weapon_extras = LMB_MELEE.load(Ordering::Relaxed) || ads_multiplier() != 1.0;
-    let on_foot = weapon_extras && crate::vehicle::seat() == crate::vehicle::Seat::None;
+    let on_foot = weapon_extras && actual_seat == Some(crate::vehicle::Seat::None);
     let unarmed = if weapon_extras && on_foot { crate::vehicle::is_unarmed() } else { None };
     apply_lmb_melee(on_foot, wheel_open, mb, LMB_MELEE.load(Ordering::Relaxed), unarmed, &mut buttons);
     ARMED_AIMING.store(
@@ -3772,9 +3778,14 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
     let sens = camera_look_sensitivity();
     let invert_y = INVERT_Y.load(Ordering::Relaxed);
-    let (left_drag, right_drag) = {
+    static DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
+    let (left_drag, right_drag) = if left_drag_held || right_drag_held || DRAG_ACTIVE.load(Ordering::Relaxed) {
         let mut d = DRAG.lock().unwrap_or_else(|e| e.into_inner());
-        advance_drags(&mut d, left_drag_held, right_drag_held, dx, dy, drag_range(), invert_y)
+        let res = advance_drags(&mut d, left_drag_held, right_drag_held, dx, dy, drag_range(), invert_y);
+        DRAG_ACTIVE.store(res.0.is_some() || res.1.is_some(), Ordering::Relaxed);
+        res
+    } else {
+        (None, None)
     };
     // With the direct camera (LARP_MOUSE_CAMERA=direct) live, the mouse turns the camera
     // itself (`mousehook`), not the stick; in menus, the map, the weapon wheel, and while

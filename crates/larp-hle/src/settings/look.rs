@@ -1029,8 +1029,10 @@ pub(super) fn show(s: &mut State) -> bool {
         return false;
     }
     let v = view(s);
-    // A first painting here, small, tells whether GDI paints at all.
-    if paint(&v, 320, 180).is_none() {
+    // Probe once whether GDI paints at all; avoid a throwaway 320x180 DIB paint
+    // on every subsequent menu keypress.
+    static GDI_WORKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*GDI_WORKS.get_or_init(|| paint(&v, 320, 180).is_some()) {
         return false;
     }
     larp_gpu::overlay::show_painted(Arc::new(move |w, h| paint(&v, w, h)));

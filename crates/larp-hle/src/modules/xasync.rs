@@ -153,27 +153,6 @@ impl QueueAccounting {
         Some(WorkGuard(Arc::clone(self)))
     }
 
-    fn wait_delay(&self, deadline: Instant) -> bool {
-        let mut term = lock(&self.term);
-        while !term.terminated {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return false;
-            };
-            if remaining.is_zero() {
-                return false;
-            }
-            let (guard, result) = self
-                .term_cv
-                .wait_timeout(term, remaining)
-                .unwrap_or_else(|e| e.into_inner());
-            term = guard;
-            if result.timed_out() {
-                return term.terminated;
-            }
-        }
-        true
-    }
-
     fn take_ready_termination_callbacks(
         self: &Arc<Self>,
         term: &mut TermState,
@@ -380,16 +359,21 @@ impl Port {
 }
 
 /// The thread pool behind thread-pool ports: idle workers are reused, and a
-/// new one starts whenever more tasks wait than workers idle, so a callback
-/// that blocks on another never starves it. Workers stay for reuse.
+/// new one starts whenever more tasks wait than workers idle (up to a cap),
+/// so a callback that blocks on another never starves it. Workers beyond the
+/// core baseline retire after being idle for [`POOL_IDLE_RETIRE`].
+const POOL_CORE_WORKERS: usize = 4;
+const POOL_MAX_WORKERS: usize = 64;
+const POOL_IDLE_RETIRE: Duration = Duration::from_secs(30);
+
 struct Pool {
-    /// Queued tasks and the number of idle workers.
-    state: Mutex<(VecDeque<ScheduledTask>, usize)>,
+    /// `(queued tasks, idle workers, total live workers)`.
+    state: Mutex<(VecDeque<ScheduledTask>, usize, usize)>,
     ready: Condvar,
 }
 
 static POOL: Pool = Pool {
-    state: Mutex::new((VecDeque::new(), 0)),
+    state: Mutex::new((VecDeque::new(), 0, 0)),
     ready: Condvar::new(),
 };
 
@@ -400,7 +384,8 @@ impl Pool {
             return Err(task);
         }
         state.0.push_back(task);
-        if state.0.len() > state.1 {
+        if state.0.len() > state.1 && state.2 < POOL_MAX_WORKERS {
+            state.2 += 1;
             std::thread::spawn(move || {
                 larp_tracy::thread_name("xasync: worker");
                 super::placement::title_thread();
@@ -422,8 +407,21 @@ impl Pool {
         loop {
             while state.0.is_empty() {
                 state.1 += 1;
-                state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
-                state.1 -= 1;
+                if state.2 > POOL_CORE_WORKERS {
+                    let (next, res) = self
+                        .ready
+                        .wait_timeout(state, POOL_IDLE_RETIRE)
+                        .unwrap_or_else(|e| e.into_inner());
+                    state = next;
+                    state.1 -= 1;
+                    if res.timed_out() && state.0.is_empty() && state.2 > POOL_CORE_WORKERS {
+                        state.2 -= 1;
+                        return;
+                    }
+                } else {
+                    state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+                    state.1 -= 1;
+                }
             }
             let task = state.0.pop_front();
             drop(state);
@@ -432,6 +430,106 @@ impl Pool {
                 task.run(canceled);
             }
             state = lock(&self.state);
+        }
+    }
+}
+
+struct DelayedEntry {
+    deadline: Instant,
+    seq: u64,
+    queue: Arc<Queue>,
+    port: u32,
+    scheduled: ScheduledTask,
+}
+
+impl PartialEq for DelayedEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.deadline == other.deadline && self.seq == other.seq
+    }
+}
+impl Eq for DelayedEntry {}
+impl PartialOrd for DelayedEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for DelayedEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other.deadline.cmp(&self.deadline).then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+/// Shared timer wheel for delayed `XTaskQueueSubmitCallback` calls, replacing
+/// one OS thread per delayed submission.
+struct TimerWheel {
+    state: Mutex<(std::collections::BinaryHeap<DelayedEntry>, u64, bool)>,
+    wake: Condvar,
+}
+
+static TIMERS: TimerWheel = TimerWheel {
+    state: Mutex::new((std::collections::BinaryHeap::new(), 0, false)),
+    wake: Condvar::new(),
+};
+
+impl TimerWheel {
+    fn schedule(&'static self, deadline: Instant, queue: Arc<Queue>, port: u32, scheduled: ScheduledTask) {
+        let mut guard = lock(&self.state);
+        let seq = guard.1;
+        guard.1 = seq.wrapping_add(1);
+        let earlier = guard.0.peek().is_none_or(|top| deadline < top.deadline);
+        guard.0.push(DelayedEntry { deadline, seq, queue, port, scheduled });
+        if !guard.2 {
+            guard.2 = true;
+            std::thread::spawn(move || {
+                larp_tracy::thread_name("xasync: timer");
+                super::placement::title_thread();
+                self.run()
+            });
+        } else if earlier {
+            self.wake.notify_one();
+        }
+    }
+
+    fn drain_for(&self, accounting: &Arc<QueueAccounting>) -> Vec<ScheduledTask> {
+        let mut guard = lock(&self.state);
+        let mut removed = Vec::new();
+        let mut kept = std::collections::BinaryHeap::with_capacity(guard.0.len());
+        while let Some(entry) = guard.0.pop() {
+            if entry.scheduled.belongs_to(accounting) {
+                removed.push(entry.scheduled);
+            } else {
+                kept.push(entry);
+            }
+        }
+        guard.0 = kept;
+        if !removed.is_empty() {
+            self.wake.notify_one();
+        }
+        removed
+    }
+
+    fn run(&self) {
+        let mut guard = lock(&self.state);
+        loop {
+            let Some(top) = guard.0.peek() else {
+                guard = self.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
+            let now = Instant::now();
+            if top.deadline > now {
+                let wait = top.deadline - now;
+                let (next, _) = self.wake.wait_timeout(guard, wait).unwrap_or_else(|e| e.into_inner());
+                guard = next;
+                continue;
+            }
+            let entry = guard.0.pop().expect("checked peek above");
+            drop(guard);
+            if entry.queue.is_terminated() {
+                entry.scheduled.run(true);
+            } else if let Err(scheduled) = entry.queue.deliver(entry.port, entry.scheduled) {
+                scheduled.run(true);
+            }
+            guard = lock(&self.state);
         }
     }
 }
@@ -481,15 +579,7 @@ impl Queue {
         } else {
             let queue = self.clone();
             let deadline = Instant::now() + Duration::from_millis(delay_ms.into());
-            std::thread::spawn(move || {
-                // (It delivers: the title's monitor callbacks, and an immediate port's task.)
-                super::placement::title_thread();
-                if queue.accounting.wait_delay(deadline) {
-                    scheduled.run(true);
-                } else if let Err(scheduled) = queue.deliver(port, scheduled) {
-                    scheduled.run(true);
-                }
-            });
+            TIMERS.schedule(deadline, queue, port, scheduled);
         }
         S_OK
     }
@@ -519,6 +609,7 @@ impl Queue {
         if uses_pool {
             pending.extend(POOL.drain_for(&self.accounting));
         }
+        pending.extend(TIMERS.drain_for(&self.accounting));
         pending
     }
 }
