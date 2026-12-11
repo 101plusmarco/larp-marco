@@ -173,6 +173,16 @@ impl NativeProgram {
     /// with a rule of its own that replaces code gets that code here too,
     /// on the hosts the rule is for ([`crate::emit::by_hash`]).
     pub fn patched_code(&self) -> Vec<u8> {
+        self.patched_code_cow().into_owned()
+    }
+
+    /// Borrowed slice of `self.code` when neither `by_hash` code patches nor PS
+    /// runtime patches apply; avoids cloning `self.code` on warm shader lookups.
+    pub fn patched_code_cow(&self) -> std::borrow::Cow<'_, [u8]> {
+        let has_ps_patches = matches!(&self.io, StageIo::Ps { patches, .. } if !patches.is_empty());
+        if !has_ps_patches && !crate::emit::by_hash::has_code_patch(&self.code) {
+            return std::borrow::Cow::Borrowed(&self.code);
+        }
         let mut code = self.code.clone();
         crate::emit::by_hash::replace_code(&mut code);
         if let StageIo::Ps { patches, .. } = &self.io {
@@ -183,7 +193,7 @@ impl NativeProgram {
                 }
             }
         }
-        code
+        std::borrow::Cow::Owned(code)
     }
 }
 

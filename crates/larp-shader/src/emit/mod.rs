@@ -548,16 +548,17 @@ fn emit_forms(
     let _hash = by_hash::enter_hash(by_hash::hash(c));
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
+    let whole_rule = by_hash::rule(c);
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
     // two host waves exchange them.
-    if by_hash::rule(c) == Some(by_hash::Rule::LocalWaves)
+    if whole_rule == Some(by_hash::Rule::LocalWaves)
         && native.stage == HwStage::Cs
         && native.wave64
         && host_uses_wave32()
         && lower::wave_local(p, st).is_ok()
     {
-        let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+        let local = lower::with_reject_wave64(|| lower::with_local_waves(|| emit_program(c, native, p, st, io, res)));
         if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {
             return local.map(|(shader, _)| shader);
         }
@@ -580,8 +581,8 @@ fn emit_forms(
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
         // A program named in [`by_hash`]: as the console runs it, two console lanes to a
         // host thread ([`lane_pairs`]).
-        if by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
-            let paired = lane_pairs(c, native, p);
+        if whole_rule == Some(by_hash::Rule::LanePairs) {
+            let paired = lower::with_reject_wave64(|| lane_pairs(c, native, p));
             if done(&paired) {
                 return paired.map(|(shader, _)| shader);
             }
@@ -610,8 +611,8 @@ fn emit_forms(
         // lane the console keeps out of a region stays out of it), the per-lane branches
         // around its cross-lane code are the whole wave's ([`widen`]), and the two host
         // waves exchange there.
-        if by_hash::rule(c) == Some(by_hash::Rule::WaveWide) {
-            let again = widen(c, native, p, false, Some((st, io, res)));
+        if whole_rule == Some(by_hash::Rule::WaveWide) {
+            let again = lower::with_reject_wave64(|| widen(c, native, p, false, Some((st, io, res))));
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
@@ -621,21 +622,31 @@ fn emit_forms(
         // around its cross-lane code are the whole wave's ([`widen`]), the two host waves
         // exchange there, and first-lane reads of values made of scalars need no exchange
         // ([`lower::with_made`]).
-        if by_hash::rule(c) == Some(by_hash::Rule::WaveWideMade) {
-            let again = lower::with_made(|| widen(c, native, p, false, Some((st, io, res))));
+        if whole_rule == Some(by_hash::Rule::WaveWideMade) {
+            let again = lower::with_reject_wave64(|| {
+                lower::with_made(|| widen(c, native, p, false, Some((st, io, res))))
+            });
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
         }
-        let forms = [form(ir::without_early_outs(p)), form(ir::without_skips(p, false))];
-        for f in &forms {
-            if let Some((p, st, io, res)) = f {
-                let again = emit_program(c, native, p, st, io, res);
-                if done(&again) {
-                    return again.map(|(shader, _)| shader);
-                }
+        // Build `forms[0]` first and only construct `forms[1]` (`without_skips`)
+        // if `forms[0]` does not resolve to wave32.
+        let form0 = form(ir::without_early_outs(p));
+        if let Some((p, st, io, res)) = &form0 {
+            let again = lower::with_reject_wave64(|| emit_program(c, native, p, st, io, res));
+            if done(&again) {
+                return again.map(|(shader, _)| shader);
             }
         }
+        let form1 = form(ir::without_skips(p, false));
+        if let Some((p, st, io, res)) = &form1 {
+            let again = lower::with_reject_wave64(|| emit_program(c, native, p, st, io, res));
+            if done(&again) {
+                return again.map(|(shader, _)| shader);
+            }
+        }
+        let forms = [form0, form1];
         // The form with every skip left out that the code after it cannot see
         // ([`ir::without_skips`]): made where it is first tried (below), taken again last.
         let mut deep = None;
@@ -649,7 +660,7 @@ fn emit_forms(
                 // lane runs, where the two host waves can exchange.
                 let deep = deep.get_or_insert_with(|| form(ir::without_skips(p, true)));
                 if let Some((p, st, io, res)) = &*deep {
-                    let again = emit_program(c, native, p, st, io, res);
+                    let again = lower::with_reject_wave64(|| emit_program(c, native, p, st, io, res));
                     if done(&again) {
                         return again.map(|(shader, _)| shader);
                     }
@@ -659,8 +670,10 @@ fn emit_forms(
                 // program as it is: no skip is left out, so a wave with no lane left for a
                 // region stays out of it as on the console), and the two host waves exchange
                 // those values there.
-                if by_hash::rule(c) == Some(by_hash::Rule::ConsoleBranches) {
-                    let again = lower::with_console_branches(|| widen(c, native, p, true, None));
+                if whole_rule == Some(by_hash::Rule::ConsoleBranches) {
+                    let again = lower::with_reject_wave64(|| {
+                        lower::with_console_branches(|| widen(c, native, p, true, None))
+                    });
                     if done(&again) {
                         return again.map(|(shader, _)| shader);
                     }
@@ -677,7 +690,9 @@ fn emit_forms(
             // (CS_Prop_BatchCull and CS_Tree_BatchCull: counts and offsets
             // read from the heap, in loops nested three deep).
             if idiom(p, st) == exact {
-                let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+                let local = lower::with_reject_wave64(|| {
+                    lower::with_local_waves(|| emit_program(c, native, p, st, io, res))
+                });
                 if done(&local) {
                     return local.map(|(shader, _)| shader);
                 }
@@ -686,7 +701,9 @@ fn emit_forms(
                 if let Some((p, st, io, res)) = f
                     && idiom(p, st) == exact
                 {
-                    let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+                    let local = lower::with_reject_wave64(|| {
+                        lower::with_local_waves(|| emit_program(c, native, p, st, io, res))
+                    });
                     if done(&local) {
                         return local.map(|(shader, _)| shader);
                     }
@@ -697,13 +714,17 @@ fn emit_forms(
             // Last: every mask and lane read per host wave.
             for f in &forms {
                 if let Some((p, st, io, res)) = f {
-                    let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
+                    let local = lower::with_reject_wave64(|| {
+                        lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res))
+                    });
                     if done(&local) {
                         return local.map(|(shader, _)| shader);
                     }
                 }
             }
-            let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
+            let local = lower::with_reject_wave64(|| {
+                lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res))
+            });
             if done(&local) {
                 return local.map(|(shader, _)| shader);
             }
@@ -727,7 +748,7 @@ fn emit_forms(
         ];
         if let Some(base) = bases.into_iter().flatten().next() {
             let first = std::ptr::eq(base, p).then_some((st, io, res));
-            let again = widen(c, native, base, false, first);
+            let again = lower::with_reject_wave64(|| widen(c, native, base, false, first));
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }

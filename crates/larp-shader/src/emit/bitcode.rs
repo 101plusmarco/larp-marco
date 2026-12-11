@@ -848,10 +848,12 @@ impl Module {
                 Some(lx.min(ly))
             }
             Op::Phi(inc) if is_f32 => {
-                if inc.is_empty() || visiting.contains(&idx) {
+                const TAG_MIN: u32 = 0 << 30;
+                let key = idx | TAG_MIN;
+                if inc.is_empty() || visiting.contains(&key) {
                     return None;
                 }
-                visiting.push(idx);
+                visiting.push(key);
                 let mut best = f64::INFINITY;
                 let mut ok = true;
                 for &(val, _) in inc {
@@ -880,8 +882,7 @@ impl Module {
             }
             Op::Bin(Bin::Sub, a, b) if is_f32 => {
                 let la = self.min_val_f32(*a, next, visiting)?;
-                let mut max_vis = Vec::new();
-                let mb = self.max_abs_f32(*b, next, &mut max_vis)?;
+                let mb = self.max_abs_f32(*b, next, visiting)?;
                 let raw = la - mb;
                 let lo = if raw >= 0.0 {
                     raw * ROUND_DOWN
@@ -891,11 +892,8 @@ impl Module {
                 (lo.is_finite() && lo >= -MAX_ARITH_BOUND).then_some(lo)
             }
             Op::Bin(Bin::Mul, a, b) if is_f32 => {
-                if a == b {
-                    let mut max_vis = Vec::new();
-                    if self.max_abs_f32(*a, next, &mut max_vis).is_some() {
-                        return Some(0.0);
-                    }
+                if a == b && self.max_abs_f32(*a, next, visiting).is_some() {
+                    return Some(0.0);
                 }
                 let la = self.min_val_f32(*a, next, visiting)?;
                 let lb = self.min_val_f32(*b, next, visiting)?;
@@ -904,10 +902,8 @@ impl Module {
                     let both_finite = if both_pos {
                         true
                     } else {
-                        let mut va = Vec::new();
-                        let mut vb = Vec::new();
-                        self.max_abs_f32(*a, next, &mut va).is_some()
-                            && self.max_abs_f32(*b, next, &mut vb).is_some()
+                        self.max_abs_f32(*a, next, visiting).is_some()
+                            && self.max_abs_f32(*b, next, visiting).is_some()
                     };
                     if both_finite {
                         let prod = la * lb;
@@ -924,10 +920,7 @@ impl Module {
                         // Saturate: always in [0, 1].
                         Some(7) => Some(0.0),
                         // FAbs of finite: always >= 0.
-                        Some(6) => {
-                            let mut max_vis = Vec::new();
-                            self.max_abs_f32(args[1], next, &mut max_vis).map(|_| 0.0)
-                        }
+                        Some(6) => self.max_abs_f32(args[1], next, visiting).map(|_| 0.0),
                         // Sqrt of non-negative: >= 0 (and >= sqrt(lo) when lo >= 1e-30).
                         Some(24) => {
                             let lo = self.min_val_f32(args[1], next, visiting)?;
@@ -943,8 +936,7 @@ impl Module {
                         Some(25) => {
                             let lo = self.min_val_f32(args[1], next, visiting)?;
                             if lo >= 1e-30 {
-                                let mut max_vis = Vec::new();
-                                if let Some(ma) = self.max_abs_f32(args[1], next, &mut max_vis) {
+                                if let Some(ma) = self.max_abs_f32(args[1], next, visiting) {
                                     let lb = (1.0 / ma.max(lo).sqrt()) * ROUND_DOWN;
                                     Some(if lb < 1e-35 { 0.0 } else { lb })
                                 } else {
@@ -963,8 +955,7 @@ impl Module {
                                     Some(0.0)
                                 }
                             } else {
-                                let mut max_vis = Vec::new();
-                                let ma = self.max_abs_f32(args[1], next, &mut max_vis)?;
+                                let ma = self.max_abs_f32(args[1], next, visiting)?;
                                 if ma <= 100.0 {
                                     Some(2.0f64.powf(-ma) * ROUND_DOWN)
                                 } else {
@@ -973,15 +964,9 @@ impl Module {
                             }
                         }
                         // Cos, Sin of finite: always >= -1.0.
-                        Some(12 | 13) => {
-                            let mut max_vis = Vec::new();
-                            self.max_abs_f32(args[1], next, &mut max_vis).map(|_| -1.0)
-                        }
+                        Some(12 | 13) => self.max_abs_f32(args[1], next, visiting).map(|_| -1.0),
                         // Frac of finite: always >= 0.0.
-                        Some(22) => {
-                            let mut max_vis = Vec::new();
-                            self.max_abs_f32(args[1], next, &mut max_vis).map(|_| 0.0)
-                        }
+                        Some(22) => self.max_abs_f32(args[1], next, visiting).map(|_| 0.0),
                         _ => None,
                     }
                 } else if name == "dx.op.binary.f32" && args.len() == 3 {
@@ -1057,10 +1042,12 @@ impl Module {
                 Some(hx.max(hy))
             }
             Op::Phi(inc) if is_f32 => {
-                if inc.is_empty() || visiting.contains(&idx) {
+                const TAG_MAX: u32 = 1 << 30;
+                let key = idx | TAG_MAX;
+                if inc.is_empty() || visiting.contains(&key) {
                     return None;
                 }
-                visiting.push(idx);
+                visiting.push(key);
                 let mut best = f64::NEG_INFINITY;
                 let mut ok = true;
                 for &(val, _) in inc {
@@ -1087,11 +1074,9 @@ impl Module {
             }
             Op::Bin(Bin::Sub, a, b) if is_f32 => {
                 if self.float_k(*a).is_some_and(|k| k == 0.0) {
-                    let mut min_vis = Vec::new();
-                    return self.min_val_f32(*b, next, &mut min_vis).map(|lo| -lo);
+                    return self.min_val_f32(*b, next, visiting).map(|lo| -lo);
                 }
-                let mut max_vis = Vec::new();
-                self.max_abs_f32(v, depth, &mut max_vis)
+                self.max_abs_f32(v, next, visiting)
             }
             Op::Call(f, args) => {
                 let name = self.funcs[*f as usize].name.as_str();
@@ -1122,14 +1107,10 @@ impl Module {
                         _ => None,
                     }
                 } else {
-                    let mut max_vis = Vec::new();
-                    self.max_abs_f32(v, depth, &mut max_vis)
+                    self.max_abs_f32(v, next, visiting)
                 }
             }
-            _ => {
-                let mut max_vis = Vec::new();
-                self.max_abs_f32(v, depth, &mut max_vis)
-            }
+            _ => self.max_abs_f32(v, next, visiting),
         }
     }
 
@@ -1213,8 +1194,7 @@ impl Module {
                 {
                     f64::from(k).abs()
                 } else {
-                    let mut min_vis = Vec::new();
-                    self.min_val_f32(*den, next, &mut min_vis)?
+                    self.min_val_f32(*den, next, visiting)?
                 };
                 if eps >= 1e-30 {
                     let bound = (mn / eps) * ROUND_SLACK;
@@ -1224,10 +1204,12 @@ impl Module {
                 }
             }
             Op::Phi(inc) if is_f32 => {
-                if inc.is_empty() || visiting.contains(&idx) {
+                const TAG_ABS: u32 = 2 << 30;
+                let key = idx | TAG_ABS;
+                if inc.is_empty() || visiting.contains(&key) {
                     return None;
                 }
-                visiting.push(idx);
+                visiting.push(key);
                 let mut best = 0.0f64;
                 let mut ok = true;
                 for &(val, _) in inc {
@@ -1255,8 +1237,7 @@ impl Module {
                         }
                         // Exp (exp2): finite if upper-bounded <= 116 (exp2(-Inf) == 0).
                         Some(21) => {
-                            let mut max_vis = Vec::new();
-                            let hi = self.max_val_f32(args[1], next, &mut max_vis)?;
+                            let hi = self.max_val_f32(args[1], next, visiting)?;
                             if hi <= 116.0 {
                                 let bound = 2.0f64.powf(hi.max(-150.0)) * ROUND_SLACK;
                                 (bound.is_finite() && bound <= MAX_ARITH_BOUND).then_some(bound)
@@ -1267,8 +1248,7 @@ impl Module {
                         // Log (log2): finite iff 0 < eps <= arg <= ma < +Inf.
                         Some(23) => {
                             let ma = self.max_abs_f32(args[1], next, visiting)?;
-                            let mut min_vis = Vec::new();
-                            let eps = self.min_val_f32(args[1], next, &mut min_vis)?;
+                            let eps = self.min_val_f32(args[1], next, visiting)?;
                             if eps >= 1e-30 && ma >= eps {
                                 let bound =
                                     eps.log2().abs().max(ma.log2().abs()) * ROUND_SLACK;
@@ -1280,8 +1260,7 @@ impl Module {
                         // Sqrt: finite iff 0 <= arg <= ma < +Inf.
                         Some(24) => {
                             let ma = self.max_abs_f32(args[1], next, visiting)?;
-                            let mut min_vis = Vec::new();
-                            let lo = self.min_val_f32(args[1], next, &mut min_vis)?;
+                            let lo = self.min_val_f32(args[1], next, visiting)?;
                             if lo >= 0.0 {
                                 let bound = ma.sqrt() * ROUND_SLACK;
                                 (bound.is_finite() && bound <= MAX_ARITH_BOUND).then_some(bound)
@@ -1291,8 +1270,7 @@ impl Module {
                         }
                         // Rsqrt: finite iff arg >= eps >= 1e-30 (rsqrt(+Inf) == +0.0).
                         Some(25) => {
-                            let mut min_vis = Vec::new();
-                            let eps = self.min_val_f32(args[1], next, &mut min_vis)?;
+                            let eps = self.min_val_f32(args[1], next, visiting)?;
                             if eps >= 1e-30 {
                                 let bound = (1.0 / eps.sqrt()) * ROUND_SLACK;
                                 (bound.is_finite() && bound <= MAX_ARITH_BOUND).then_some(bound)
@@ -1316,19 +1294,11 @@ impl Module {
                                 (Some(ma), Some(mb)) => Some(ma.max(mb)),
                                 (None, Some(mb)) => self
                                     .fmin_operand_max_abs_f32(args[1], next, visiting)
-                                    .or_else(|| {
-                                        let mut max_vis = Vec::new();
-                                        self.max_val_f32(args[1], next, &mut max_vis)
-                                            .map(f64::abs)
-                                    })
+                                    .or_else(|| self.max_val_f32(args[1], next, visiting).map(f64::abs))
                                     .map(|ua| mb.max(ua)),
                                 (Some(ma), None) => self
                                     .fmin_operand_max_abs_f32(args[2], next, visiting)
-                                    .or_else(|| {
-                                        let mut max_vis = Vec::new();
-                                        self.max_val_f32(args[2], next, &mut max_vis)
-                                            .map(f64::abs)
-                                    })
+                                    .or_else(|| self.max_val_f32(args[2], next, visiting).map(f64::abs))
                                     .map(|ub| ma.max(ub)),
                                 (None, None) => None,
                             }
@@ -1341,19 +1311,11 @@ impl Module {
                                 (Some(ma), Some(mb)) => Some(ma.max(mb)),
                                 (None, Some(mb)) => self
                                     .fmax_operand_max_abs_f32(args[1], next, visiting)
-                                    .or_else(|| {
-                                        let mut min_vis = Vec::new();
-                                        self.min_val_f32(args[1], next, &mut min_vis)
-                                            .map(f64::abs)
-                                    })
+                                    .or_else(|| self.min_val_f32(args[1], next, visiting).map(f64::abs))
                                     .map(|la| mb.max(la)),
                                 (Some(ma), None) => self
                                     .fmax_operand_max_abs_f32(args[2], next, visiting)
-                                    .or_else(|| {
-                                        let mut min_vis = Vec::new();
-                                        self.min_val_f32(args[2], next, &mut min_vis)
-                                            .map(f64::abs)
-                                    })
+                                    .or_else(|| self.min_val_f32(args[2], next, visiting).map(f64::abs))
                                     .map(|lb| ma.max(lb)),
                                 (None, None) => None,
                             }

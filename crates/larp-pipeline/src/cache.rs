@@ -13,11 +13,19 @@ pub struct CacheKey(blake3::Hash);
 
 impl CacheKey {
     pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
+        Self::from_parts(converter.id(), converter.version(), &[input])
+    }
+
+    /// Computes the identical BLAKE3 cache key across multiple slices without
+    /// concatenating them into an intermediate buffer.
+    pub fn from_parts(id: &str, version: u32, parts: &[&[u8]]) -> Self {
         let mut h = blake3::Hasher::new();
-        h.update(converter.id().as_bytes());
+        h.update(id.as_bytes());
         h.update(&[0]);
-        h.update(&converter.version().to_le_bytes());
-        h.update(input);
+        h.update(&version.to_le_bytes());
+        for part in parts {
+            h.update(part);
+        }
         CacheKey(h.finalize())
     }
 
@@ -48,20 +56,59 @@ impl Cache {
 
     /// Returns the cached output for `input`, converting it first if needed.
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
+        let (path, _) = self.read_or_convert_parts(
+            converter.id(),
+            converter.version(),
+            &[input],
+            false,
+            || converter.convert(input),
+        )?;
+        Ok(path)
+    }
+
+    /// Look up or populate a cache entry keyed by `parts` (hashed incrementally
+    /// with no concatenation copy). When `read_hit` is true and the entry is
+    /// already on disk, returns `(path, Some(bytes))` in a single file read; on
+    /// miss it runs `convert`, publishes atomically, and returns `(path, None)`.
+    pub fn read_or_convert_parts(
+        &self,
+        id: &str,
+        version: u32,
+        parts: &[&[u8]],
+        read_hit: bool,
+        convert: impl FnOnce() -> Result<Vec<u8>>,
+    ) -> Result<(PathBuf, Option<Vec<u8>>)> {
         let looking = larp_tracy::zone!("cache: look up");
-        let key = CacheKey::new(converter, input);
+        let key = CacheKey::from_parts(id, version, parts);
         let path = self.path_for(&key);
-        let found = is_usable(&path);
-        drop(looking);
-        if found {
-            tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache: hit");
-            return Ok(path);
+        if read_hit {
+            if let Ok(bytes) = std::fs::read(&path)
+                && !bytes.is_empty()
+            {
+                drop(looking);
+                tracing::trace!(converter = id, key = %key.to_hex(), "cache: hit");
+                return Ok((path, Some(bytes)));
+            }
+            drop(looking);
+        } else {
+            let found = is_usable(&path);
+            drop(looking);
+            if found {
+                tracing::trace!(converter = id, key = %key.to_hex(), "cache: hit");
+                return Ok((path, None));
+            }
         }
         // Skip the registry on hits; coalesce only concurrent misses for this path.
         let flight = Flight::new(&path);
         let _guard = flight.lock().lock().unwrap_or_else(|e| e.into_inner());
-        if is_usable(&path) {
-            return Ok(path.clone());
+        if read_hit {
+            if let Ok(bytes) = std::fs::read(&path)
+                && !bytes.is_empty()
+            {
+                return Ok((path.clone(), Some(bytes)));
+            }
+        } else if is_usable(&path) {
+            return Ok((path.clone(), None));
         }
         // A zero-length entry can only be torn: converter output is renamed
         // into place after a full write, and is never empty. Drop it so the
@@ -70,9 +117,7 @@ impl Cache {
         if is_empty_file(&path) {
             let _ = std::fs::remove_file(&path);
         }
-        let output = converter
-            .convert(input)
-            .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
+        let output = convert().with_context(|| format!("converter {id} v{version}"))?;
         let _zone = larp_tracy::zone!("cache: write");
         let dir = path.parent().expect("hashed path has a parent");
         std::fs::create_dir_all(dir)?;
@@ -104,12 +149,18 @@ impl Cache {
             let _ = std::fs::remove_file(&tmp);
             // A concurrent process may have published the same key while we
             // converted. If the destination now exists, treat it as a hit.
-            if is_usable(&path) {
-                return Ok(path.clone());
+            if read_hit {
+                if let Ok(bytes) = std::fs::read(&path)
+                    && !bytes.is_empty()
+                {
+                    return Ok((path.clone(), Some(bytes)));
+                }
+            } else if is_usable(&path) {
+                return Ok((path.clone(), None));
             }
         }
         published?;
-        Ok(path.clone())
+        Ok((path.clone(), None))
     }
 }
 

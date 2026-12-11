@@ -466,6 +466,10 @@ fn stripped_gone_of(h: u64) -> bool {
 }
 
 /// The hash `c` is known by, as a number (its 16 hex digits).
+pub(crate) fn has_code_patch(code: &[u8]) -> bool {
+    code_rules(code).next().is_some()
+}
+
 pub(super) fn hash(c: &Container) -> u64 {
     let h = blake3::hash(c.raw);
     u64::from_be_bytes(h.as_bytes()[..8].try_into().expect("8 bytes"))
@@ -726,7 +730,7 @@ fn rules_digest_with_scoped(
         any = true;
     }
     let features = program.map_or(crate::gfx10::CodeFeatures::ALL, |p| {
-        crate::gfx10::scan_features(&p.patched_code())
+        crate::gfx10::scan_features(&p.patched_code_cow())
     });
     if features.bvh {
         push_tag!(15);

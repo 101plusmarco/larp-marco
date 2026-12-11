@@ -1450,8 +1450,25 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     // Values something reads, directly or through joins. A scalar operation none of whose
     // results is read reads nothing either (the compiler restores EXEC from a saved mask
     // and overwrites it at once where two branches end together).
-    let mut live: std::collections::HashSet<Value> = Default::default();
-    let idle = |inst: &Inst, live: &std::collections::HashSet<Value>| {
+    let mut max_val = 0usize;
+    for block in &p.blocks {
+        for phi in &block.phis {
+            max_val = max_val.max(phi.value.0 as usize);
+            for &a in &phi.args {
+                max_val = max_val.max(a.0 as usize);
+            }
+        }
+        for inst in &block.insts {
+            for r in &inst.reads {
+                max_val = max_val.max(r.1.0 as usize);
+            }
+            for w in &inst.writes {
+                max_val = max_val.max(w.1.0 as usize);
+            }
+        }
+    }
+    let mut live = vec![false; max_val + 1];
+    let idle = |inst: &Inst, live: &[bool]| {
         let name = inst.name();
         matches!(inst.fields, crate::gfx10::Fields::Sop { .. })
             && !(name.starts_with("s_setpc")
@@ -1460,7 +1477,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 || name.starts_with("s_rfe")
                 || name.starts_with("s_movrel")
                 || name.starts_with("s_subvector"))
-            && inst.writes.iter().all(|w| !live.contains(&w.1))
+            && inst.writes.iter().all(|w| !live[w.1.0 as usize])
     };
     for block in &p.blocks {
         for inst in &block.insts {
@@ -1479,14 +1496,22 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             for inst in &block.insts {
                 if !idle(inst, &live) {
                     for r in &inst.reads {
-                        changed |= live.insert(r.1);
+                        let slot = &mut live[r.1.0 as usize];
+                        if !*slot {
+                            *slot = true;
+                            changed = true;
+                        }
                     }
                 }
             }
             for phi in &block.phis {
-                if live.contains(&phi.value) {
+                if live[phi.value.0 as usize] {
                     for &a in &phi.args {
-                        changed |= live.insert(a);
+                        let slot = &mut live[a.0 as usize];
+                        if !*slot {
+                            *slot = true;
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -1550,10 +1575,12 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             for (v, empty, scc) in merged {
                 set(&mut facts, v, empty, scc);
             }
+            let mut empty = Vec::new();
             for inst in &block.insts {
                 let name = inst.name();
                 let none = empty_mask(inst, &facts, EXEC);
-                let mut empty = vec![false; inst.writes.len()];
+                empty.clear();
+                empty.resize(inst.writes.len(), false);
                 let mut scc = None;
                 if matches!(name, "s_mov_b32" | "s_mov_b64")
                     && inst.reads.len() == inst.writes.len()
@@ -1575,7 +1602,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 } else if none && name.starts_with("v_cmp") {
                     empty.fill(true);
                 }
-                for (e, w) in empty.into_iter().zip(&inst.writes) {
+                for (&e, w) in empty.iter().zip(&inst.writes) {
                     set(&mut facts, w.1, e, if w.0 == Reg::Scc { scc } else { None });
                 }
             }
@@ -1613,7 +1640,8 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 if !seen.insert(start.clone()) {
                     continue;
                 }
-                let mut chain = vec![start.clone()];
+                let mut chain: HashSet<State> = HashSet::new();
+                chain.insert(start.clone());
                 let mut at = start;
                 loop {
                     budget -= 1;
@@ -1634,7 +1662,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                     if !seen.insert(next.clone()) {
                         break;
                     }
-                    chain.push(next.clone());
+                    chain.insert(next.clone());
                     at = next;
                 }
             }
@@ -1709,7 +1737,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 Reg::V(_) => false,
             };
             // (a join nothing reads shows no one the difference)
-            if !scalar || deep && !live.contains(&phi.value) {
+            if !scalar || deep && !live[phi.value.0 as usize] {
                 continue;
             }
             let before: Vec<Value> =

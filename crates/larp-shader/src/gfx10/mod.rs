@@ -91,31 +91,161 @@ impl CodeFeatures {
 /// Conservative, fail-closed feature scan of GFX10 machine code for
 /// `emit::rules_for` cache-key scoping: on any decode or bounds error, returns
 /// [`CodeFeatures::ALL`].
+///
+/// Zero-allocation per-instruction walk: tracks visited word slots in a flat
+/// byte map (`0` = unseen, `1` = instruction start, `2` = instruction tail) so
+/// overlapping branch targets are caught in O(1) without allocating or sorting
+/// a `Vec<Instruction>`.
 pub fn scan_features(code: &[u8]) -> CodeFeatures {
-    let mut features = CodeFeatures::default();
-    let res = walk_code(code, |inst, flow| {
-        let name = inst.name();
-        if inst.encoding == Encoding::Mimg && name.is_some_and(|n| n.starts_with("image_bvh")) {
-            features.bvh = true;
-        }
-        if name.is_some_and(|n| n == "v_perm_b32" || n.starts_with("v_movrel")) {
-            features.perm_or_indexed_vgpr = true;
-        }
-        // Treat `s_setpc_b64` conservatively: worklist walk order can visit `s_setpc_b64`
-        // before its preceding `s_getpc_b64`+add run, whereas `ir::build` resolves `far_jump`
-        // over the full sorted decode list and can turn it into a backward loop edge.
-        if name == Some("s_setpc_b64")
-            || matches!(flow, Flow::Jump(target) | Flow::Branch(target) if target <= inst.offset)
-        {
-            features.backward_branch = true;
-        }
-        features.is_all()
-    });
-    if res.is_err() {
-        CodeFeatures::ALL
-    } else {
-        features
+    if !code.len().is_multiple_of(4) {
+        return CodeFeatures::ALL;
     }
+    let word_count = code.len() / 4;
+    let mut visited = vec![0u8; word_count];
+    let mut pending = vec![0usize];
+    let mut features = CodeFeatures::default();
+    while let Some(mut offset) = pending.pop() {
+        // Keep the last 4 straight-line instructions to resolve `s_setpc_b64` far jumps.
+        let mut recent = [(0usize, Encoding::Sopp, 0u16, 0u8, 0u32, 0u32); 4];
+        let mut recent_len = 0usize;
+        while offset < code.len() {
+            let idx = offset / 4;
+            match visited[idx] {
+                1 => break,
+                2 => return CodeFeatures::ALL,
+                _ => {}
+            }
+            let Ok((encoding, opcode, len, w0, w1)) = decode_header(code, offset) else {
+                return CodeFeatures::ALL;
+            };
+            if idx + len > word_count {
+                return CodeFeatures::ALL;
+            }
+            for k in 1..len {
+                if visited[idx + k] != 0 {
+                    return CodeFeatures::ALL;
+                }
+            }
+            visited[idx] = 1;
+            for k in 1..len {
+                visited[idx + k] = 2;
+            }
+            let next = offset + 4 * len;
+            let op_name = name(encoding, opcode);
+            let flow = match flow_raw(encoding, op_name, w0, offset, next, code.len()) {
+                Ok(Flow::Stop) if op_name == Some("s_setpc_b64") => {
+                    match far_jump_recent(&recent[..recent_len], offset, w0, code.len()) {
+                        Ok(Some(t)) => Flow::Jump(t),
+                        Ok(None) => Flow::Stop,
+                        Err(_) => return CodeFeatures::ALL,
+                    }
+                }
+                Ok(f) => f,
+                Err(_) => return CodeFeatures::ALL,
+            };
+            if encoding == Encoding::Mimg && op_name.is_some_and(|n| n.starts_with("image_bvh")) {
+                features.bvh = true;
+            }
+            if op_name.is_some_and(|n| n == "v_perm_b32" || n.starts_with("v_movrel")) {
+                features.perm_or_indexed_vgpr = true;
+            }
+            if op_name == Some("s_setpc_b64")
+                || matches!(flow, Flow::Jump(target) | Flow::Branch(target) if target <= offset)
+            {
+                features.backward_branch = true;
+            }
+            if features.is_all() {
+                return features;
+            }
+            if recent_len < 4 {
+                recent[recent_len] = (offset, encoding, opcode, len as u8, w0, w1);
+                recent_len += 1;
+            } else {
+                recent.rotate_left(1);
+                recent[3] = (offset, encoding, opcode, len as u8, w0, w1);
+            }
+            match flow {
+                Flow::Next => offset = next,
+                Flow::Stop => break,
+                Flow::Jump(target) => {
+                    recent_len = 0;
+                    offset = target;
+                }
+                Flow::Branch(target) => {
+                    pending.push(target);
+                    offset = next;
+                }
+            }
+        }
+        if offset >= code.len() {
+            return CodeFeatures::ALL;
+        }
+    }
+    features
+}
+
+fn flow_raw(
+    encoding: Encoding,
+    op_name: Option<&'static str>,
+    w0: u32,
+    offset: usize,
+    next: usize,
+    len: usize,
+) -> Result<Flow, ShaderError> {
+    let target = || {
+        let delta = 4 * i64::from(w0 as u16 as i16);
+        usize::try_from(next as i64 + delta)
+            .ok()
+            .filter(|&t| t < len)
+            .ok_or(isa(offset, "branch target outside the code"))
+    };
+    Ok(match (encoding, op_name.unwrap_or("")) {
+        (
+            Encoding::Sopp,
+            "s_endpgm" | "s_endpgm_saved" | "s_endpgm_ordered_ps_done" | "s_code_end",
+        ) => Flow::Stop,
+        (Encoding::Sopp, "s_branch") => Flow::Jump(target()?),
+        (Encoding::Sopp, n) if n.starts_with("s_cbranch_") => Flow::Branch(target()?),
+        (Encoding::Sopk, "s_call_b64") => Flow::Branch(target()?),
+        (Encoding::Sop1, "s_setpc_b64") => Flow::Stop,
+        _ => Flow::Next,
+    })
+}
+
+fn far_jump_recent(
+    recent: &[(usize, Encoding, u16, u8, u32, u32)],
+    setpc_offset: usize,
+    setpc_w0: u32,
+    len: usize,
+) -> Result<Option<usize>, ShaderError> {
+    let n = setpc_w0 & 0xFF;
+    let mut delta = None;
+    let mut at = setpc_offset;
+    for &(prev_offset, prev_enc, prev_op, prev_len, w, w1) in recent.iter().rev() {
+        if prev_offset + 4 * usize::from(prev_len) != at {
+            break;
+        }
+        let (sdst, ssrc0, ssrc1) = ((w >> 16) & 0x7F, w & 0xFF, (w >> 8) & 0xFF);
+        match (prev_enc, name(prev_enc, prev_op)) {
+            (Encoding::Sop2, Some(op @ ("s_add_u32" | "s_sub_u32")))
+                if sdst == n && ssrc0 == n && ssrc1 == 0xFF && delta.is_none() =>
+            {
+                let literal = i64::from(w1 as i32);
+                delta = Some(if op == "s_add_u32" { literal } else { -literal });
+            }
+            (Encoding::Sop1, Some("s_getpc_b64")) if sdst == n => {
+                let Some(delta) = delta else { break };
+                return usize::try_from(prev_offset as i64 + 4 + delta)
+                    .ok()
+                    .filter(|&t| t < len)
+                    .map(Some)
+                    .ok_or(isa(setpc_offset, "far jump target outside the code"));
+            }
+            _ => {}
+        }
+        at = prev_offset;
+    }
+    Ok(None)
 }
 
 fn walk_code(
@@ -260,7 +390,7 @@ fn far_jump<'a>(
     Ok(None)
 }
 
-fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
+fn decode_header(code: &[u8], offset: usize) -> Result<(Encoding, u16, usize, u32, u32), ShaderError> {
     let word = |i: usize| {
         code.get(offset + 4 * i..offset + 4 * i + 4)
             .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
@@ -346,10 +476,21 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
             _ => return Err(isa(offset, "unknown encoding")),
         }
     };
+    let w1 = if len >= 2 { word(1)? } else { 0 };
+    Ok((encoding, opcode as u16, len, w, w1))
+}
+
+fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
+    let (encoding, opcode, len, _, _) = decode_header(code, offset)?;
+    let word = |i: usize| {
+        code.get(offset + 4 * i..offset + 4 * i + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
+            .ok_or(isa(offset, "instruction runs past the end of the code"))
+    };
     Ok(Instruction {
         offset,
         encoding,
-        opcode: opcode as u16,
+        opcode,
         words: (0..len).map(word).collect::<Result<_, _>>()?,
     })
 }

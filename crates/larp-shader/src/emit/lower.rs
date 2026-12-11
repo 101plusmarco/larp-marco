@@ -111,6 +111,27 @@ enum Stop {
     Fail(ShaderError),
 }
 
+/// Reason returned when a speculative attempt skips `Shader::finish()` because
+/// it still requires 64-lane waves on a 32-lane host.
+pub(super) const WAVE64_REJECTED: &str = "speculative attempt still requires 64-lane waves";
+
+thread_local! {
+    /// When set, `Lower::run` aborts before `Shader::finish()` if `wave_size == Some(64)`,
+    /// avoiding 8 rounds of DXIL optimization + bitcode serialization for discarded retries.
+    static REJECT_WAVE64: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn with_reject_wave64<T>(f: impl FnOnce() -> T) -> T {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            REJECT_WAVE64.set(self.0);
+        }
+    }
+    let _guard = Guard(REJECT_WAVE64.replace(true));
+    f()
+}
+
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let _zone = larp_tracy::zone!("shader: lower");
     let fixed = Fixed::new(parts);
@@ -6202,6 +6223,9 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        if wave_size == Some(64) && REJECT_WAVE64.get() {
+            return Err(unsupported(0, WAVE64_REJECTED));
+        }
         #[cfg(all(test, windows))]
         let typed_buffer_accesses = self.s.m.typed_buffer_accesses()
             .map(|(name, props, mask)| (name.to_owned(), props, mask))
