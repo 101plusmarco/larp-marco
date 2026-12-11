@@ -1188,10 +1188,14 @@ thread_local! {
 /// lane-mask branch is taken ([`Atom::QuadLive`] not made): for a program whose form with
 /// them going on with their quad does not translate.
 pub fn without_live_quads<T>(f: impl FnOnce() -> T) -> T {
-    let was = LIVE_QUADS.replace(false);
-    let r = f();
-    LIVE_QUADS.set(was);
-    r
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            LIVE_QUADS.set(self.0);
+        }
+    }
+    let _guard = Guard(LIVE_QUADS.replace(false));
+    f()
 }
 
 /// Builds the per-lane form of `program`.

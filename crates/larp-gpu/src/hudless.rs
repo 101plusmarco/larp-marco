@@ -44,18 +44,15 @@ pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088f
 /// exactly as it did before this capture existed).
 #[inline]
 pub(crate) fn wanted() -> bool {
-    static OFF: AtomicBool = AtomicBool::new(false);
-    static CHECKED: AtomicBool = AtomicBool::new(false);
-    if !CHECKED.load(Ordering::Relaxed) {
-        let off = std::env::var("LARP_FG_HUDLESS")
-            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
-        OFF.store(off, Ordering::Relaxed);
-        CHECKED.store(true, Ordering::Relaxed);
-        if off {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = larp_core::switch::on_default_true("LARP_FG_HUDLESS");
+        if !on {
             tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
         }
-    }
-    !OFF.load(Ordering::Relaxed) && crate::dlssfg::generated_each() != 0
+        on
+    });
+    on && crate::dlssfg::generated_each() != 0
 }
 
 /// Whether [`HUD_SUBMITTED`] currently has any entries.

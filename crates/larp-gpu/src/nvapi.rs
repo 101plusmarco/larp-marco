@@ -89,17 +89,14 @@ struct NvApi {
 }
 
 fn parse_env_bool(value: &str) -> Option<bool> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "1" | "on" | "true" | "yes" => Some(true),
-        "0" | "off" | "false" | "no" => Some(false),
-        _ => None,
-    }
+    larp_core::switch::known_bool(Some(std::ffi::OsStr::new(value)))
 }
 
 fn cvv_asked() -> bool {
-    if let Ok(v) = std::env::var("LARP_CVV")
-        && let Some(parsed) = parse_env_bool(&v)
-    {
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    if let Some(parsed) = *OVERRIDE.get_or_init(|| {
+        larp_core::switch::known_bool(std::env::var_os("LARP_CVV").as_deref())
+    }) {
         return parsed;
     }
     ASKED.load(Ordering::Relaxed)

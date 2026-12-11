@@ -154,12 +154,7 @@ fn trigger_setting() -> TriggerSetting {
 
 /// Trimmed boolean flag parser (`1`/`on`/`true`/`yes`).
 pub(super) fn parse_flag(raw: Option<&str>) -> bool {
-    raw.map(str::trim).is_some_and(|v| {
-        v == "1"
-            || v.eq_ignore_ascii_case("on")
-            || v.eq_ignore_ascii_case("true")
-            || v.eq_ignore_ascii_case("yes")
-    })
+    larp_core::switch::known_bool(raw.map(std::ffi::OsStr::new)) == Some(true)
 }
 
 pub(super) fn env_flag(name: &str) -> bool {

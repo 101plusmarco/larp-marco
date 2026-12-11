@@ -83,15 +83,7 @@ static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static SUPPORTED: AtomicBool = AtomicBool::new(true);
 
 fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
-    value
-        .and_then(|v| v.to_str())
-        .map(str::trim)
-        .is_none_or(|v| {
-            v != "0"
-                && !v.eq_ignore_ascii_case("off")
-                && !v.eq_ignore_ascii_case("false")
-                && !v.eq_ignore_ascii_case("no")
-        })
+    larp_core::switch::value_on_default_true("LARP_RESIDENCY_*", value)
 }
 
 /// Whether WDDM residency priority tagging is active (`LARP_RESIDENCY_PRIORITY`, default on).

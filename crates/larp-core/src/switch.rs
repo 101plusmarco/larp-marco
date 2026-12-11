@@ -19,7 +19,7 @@ pub fn on(name: &str) -> bool {
 
 /// Read a switch from a value already read, as [`on`] does; `name` is only
 /// for the warning.
-fn value_on(name: &str, value: Option<&OsStr>) -> bool {
+pub fn value_on(name: &str, value: Option<&OsStr>) -> bool {
     match said(value) {
         Said::Unset | Said::Off => false,
         Said::On => true,
@@ -27,6 +27,47 @@ fn value_on(name: &str, value: Option<&OsStr>) -> bool {
             tracing::warn!("{name}: {value:?} is not a switch word, read as on; use 1 or 0");
             true
         }
+    }
+}
+
+/// Read a default-on switch `name` from the environment: on when unset or an
+/// on word, off for an off word (`0`, `off`, `false`, `no`), and on with a
+/// warning for any other value. An empty value leaves the default on.
+pub fn on_default_true(name: &str) -> bool {
+    value_on_default_true(name, std::env::var_os(name).as_deref())
+}
+
+/// Read a default-on switch from a value already read, as [`on_default_true`]
+/// does; `name` is only for the warning.
+pub fn value_on_default_true(name: &str, value: Option<&OsStr>) -> bool {
+    let Some(raw) = value else {
+        return true;
+    };
+    if raw.to_string_lossy().trim().is_empty() {
+        return true;
+    }
+    match said(Some(raw)) {
+        Said::Unset | Said::On => true,
+        Said::Off => false,
+        Said::Unknown(value) => {
+            tracing::warn!("{name}: {value:?} is not a switch word, read as on; use 1 or 0");
+            true
+        }
+    }
+}
+
+/// Parse an explicit boolean switch word (`1`/`on`/`true`/`yes` -> `Some(true)`,
+/// `0`/`off`/`false`/`no` -> `Some(false)`), returning `None` for unset, empty,
+/// or unrecognized values (no warning).
+pub fn known_bool(value: Option<&OsStr>) -> Option<bool> {
+    let raw = value?;
+    if raw.to_string_lossy().trim().is_empty() {
+        return None;
+    }
+    match said(Some(raw)) {
+        Said::On => Some(true),
+        Said::Off => Some(false),
+        Said::Unset | Said::Unknown(_) => None,
     }
 }
 
@@ -90,8 +131,28 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Said, exact_on_in, said, value_on, word_in};
+    use super::{Said, exact_on_in, known_bool, said, value_on, value_on_default_true, word_in};
     use std::ffi::OsStr;
+
+    #[test]
+    fn default_true_and_known_bool_follow_shared_switch_words() {
+        let on = |v: Option<&str>| value_on_default_true("LARP_TEST", v.map(OsStr::new));
+        assert!(on(None));
+        assert!(on(Some("")));
+        assert!(on(Some(" 1 ")));
+        assert!(on(Some("on")));
+        assert!(!on(Some("0")));
+        assert!(!on(Some(" 0 ")));
+        assert!(!on(Some("off")));
+        assert!(!on(Some("FALSE")));
+        assert!(!on(Some("no")));
+
+        assert_eq!(known_bool(None), None);
+        assert_eq!(known_bool(Some(OsStr::new(""))), None);
+        assert_eq!(known_bool(Some(OsStr::new(" yes "))), Some(true));
+        assert_eq!(known_bool(Some(OsStr::new(" false "))), Some(false));
+        assert_eq!(known_bool(Some(OsStr::new("maybe"))), None);
+    }
 
     fn said_str(value: &str) -> Said<'_> {
         said(Some(OsStr::new(value)))

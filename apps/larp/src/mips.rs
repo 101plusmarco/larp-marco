@@ -495,12 +495,6 @@ fn unreached(address: u64, what: &str) -> ! {
     std::process::abort()
 }
 
-/// The size each small whole handle was counted at.
-static SMALL: LazyLock<Mutex<HashMap<u64, u32>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// The handles handed out for the title's CPU reader.
-static CPU_READ: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
-
 /// The title's test at a release: a rounded size that is not a multiple
 /// of 64 KiB is a small range (`(u16)size != 0`).
 fn small(size: u32) -> bool {
@@ -541,11 +535,7 @@ fn hand_out(t: &At, kind: Kind, texinfo: usize, class: Class, first: u32, size: 
         shifted,
         content: t.content(texinfo),
     };
-    let handle = layer::hand_out(&range);
-    if cpu_read {
-        CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).insert(handle);
-    }
-    handle
+    layer::hand_out(&range)
 }
 
 /// A whole handle of `size` (rounded) bytes, counted: a small one at its
@@ -553,7 +543,6 @@ fn hand_out(t: &At, kind: Kind, texinfo: usize, class: Class, first: u32, size: 
 fn hand_out_whole(t: &At, texinfo: usize, class: Class, first: u32, size: u32, hash: u64, counter: &mut i32) -> u64 {
     let handle = hand_out(t, Kind::Whole, texinfo, class, first, size, hash);
     if small(size) {
-        SMALL.lock().unwrap_or_else(|e| e.into_inner()).insert(handle, size);
         *counter = counter.wrapping_add(size as i32);
     }
     handle
@@ -567,9 +556,9 @@ fn release_whole(handle: u64, size: u32) -> Option<u32> {
         warn(Warn::NotHandle, || format!("a whole range given back is no handle ({handle:#x})"));
         return None;
     }
-    let counted = SMALL.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
-    CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
-    layer::release(handle);
+    let counted = layer::release_with_size(handle)
+        .and_then(|s| u32::try_from(s).ok())
+        .filter(|&s| small(s));
     match counted {
         Some(bytes) if bytes != size => {
             warn(Warn::SmallCount, || format!("a small handle given back at {size:#x} bytes was counted at {bytes:#x}"));
@@ -590,7 +579,6 @@ fn release_in_place(handle: u64) {
         warn(Warn::NotHandle, || format!("an in-place range given back is no handle ({handle:#x})"));
         return;
     }
-    CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
     layer::release(handle);
 }
 
@@ -1512,7 +1500,7 @@ extern "system" fn readback_once() -> u64 {
             warn(Warn::Reader, || format!("the CPU reader's texture's memory is no handle ({handle:#x})"));
             return 0;
         }
-        if !CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).contains(&handle) {
+        if !layer::is_cpu_read(handle) {
             warn(Warn::Reader, || format!("the CPU reader's texture's handle {handle:#x} was not handed out for it"));
         }
         let Some(image) = layer::cpu_image(handle) else {

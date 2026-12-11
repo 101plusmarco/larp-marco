@@ -823,10 +823,19 @@ pub fn reads_pending(handle: u64) -> bool {
 /// The handle is the title's no longer. Its texture is freed when no
 /// submission in flight can read it and no slot shows it.
 pub fn release(handle: u64) {
+    let _ = release_with_size(handle);
+}
+
+/// Releases `handle` as [`release`] does, returning the `Range::size` it was
+/// handed out with (`None` if `handle` was not live).
+pub fn release_with_size(handle: u64) -> Option<u64> {
     with_mips(|m| {
-        let pending = match mip_record(m, handle) {
-            Ok(r) => r.changes.iter().any(|c| c.open > 0),
-            Err(kind) => return premise(kind, || format!("release({handle:#x})")),
+        let (pending, size) = match mip_record(m, handle) {
+            Ok(r) => (r.changes.iter().any(|c| c.open > 0), r.range.size),
+            Err(kind) => {
+                premise(kind, || format!("release({handle:#x})"));
+                return None;
+            }
         };
         if pending {
             premise(UNLANDED, || format!("handle {handle:#x} released with reads still to land (dropped as they land)"));
@@ -836,7 +845,13 @@ pub fn release(handle: u64) {
             let_go(&mut m.store, r);
         }
         free(m, handle);
-    });
+        Some(size)
+    })
+}
+
+/// Whether `handle` is live and was handed out for the title's CPU reader.
+pub fn is_cpu_read(handle: u64) -> bool {
+    with_mips(|m| mip_record(m, handle).is_ok_and(|r| r.range.cpu_read))
 }
 
 /// The store's textures `r` uses (its found changes', the one it shows) are

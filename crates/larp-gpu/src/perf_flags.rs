@@ -14,13 +14,9 @@ pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
 }
 
 /// Whether a flag's value leaves its optimization on: unset, or anything but
-/// `0` / `off`. The value is trimmed first: `set LARP_OPT_COPY_BATCH=0 ` in a
-/// `.cmd` keeps the space, and the switch must still turn the path off.
+/// an off switch word (`0` / `off` / `false` / `no`).
 fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
-    value
-        .and_then(|v| v.to_str())
-        .map(str::trim)
-        .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
+    larp_core::switch::value_on_default_true("LARP_OPT_*", value)
 }
 
 #[inline]
