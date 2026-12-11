@@ -58,6 +58,9 @@ pub(crate) fn wanted() -> bool {
     !OFF.load(Ordering::Relaxed) && crate::dlssfg::generated_each() != 0
 }
 
+/// Whether [`HUD_SUBMITTED`] currently has any entries.
+static HUD_HAS_SUBMITTED: AtomicBool = AtomicBool::new(false);
+
 /// The host textures of the last presents (their addresses): the textures
 /// the title presents (it has two, in turn).
 static SHOWN: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
@@ -126,8 +129,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown) {
         return;
     }
-    let composite =
-        triangle && INTERFACE_COMPOSITE.iter().all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash));
+    let composite = triangle && pipeline.native_frontend_shader;
     if !composite {
         HUD_COUNTS[HUD_OTHERS].fetch_add(1, Ordering::Relaxed);
         static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -138,7 +140,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
             let hashes: Vec<&str> = pipeline.stages.iter().map(|s| s.shader.hash.as_str()).collect();
             tracing::info!(
                 pipeline = %pipeline.name,
-                state = %pipeline.state,
+                state = %pipeline.state_str(),
                 triangle,
                 hashes = ?hashes,
                 after_the_copy_in_its_list = list.hudless() != 0,
@@ -198,7 +200,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
             height = desc.Height,
             format = desc.Format.0,
             pipeline = %pipeline.name,
-            state = %pipeline.state,
+            state = %pipeline.state_str(),
             "frame generation: the colour without the interface is copied in front of the title's \
              interface composite (first time)"
         );
@@ -280,6 +282,7 @@ pub(crate) fn submitted(id: u64) {
             submitted.remove(0);
         }
         submitted.push(copied);
+        HUD_HAS_SUBMITTED.store(true, Ordering::Release);
     }
 }
 
@@ -293,13 +296,24 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
     }
-    let mut submitted = lock(&HUD_SUBMITTED);
-    let first = submitted.iter().position(|c| c.target == shown_addr).map(|i| submitted.remove(i));
-    submitted.retain(|c| c.target != shown_addr);
+    let active = wanted();
+    let first = if active || HUD_HAS_SUBMITTED.load(Ordering::Acquire) {
+        let mut submitted = lock(&HUD_SUBMITTED);
+        let first = submitted.iter().position(|c| c.target == shown_addr).map(|i| submitted.remove(i));
+        submitted.retain(|c| c.target != shown_addr);
+        if submitted.is_empty() {
+            HUD_HAS_SUBMITTED.store(false, Ordering::Release);
+        }
+        first
+    } else {
+        None
+    };
     if first.is_some() {
         HUD_COUNTS[HUD_TAGGED].fetch_add(1, Ordering::Relaxed);
-    } else if wanted() {
+    } else if active {
         HUD_COUNTS[HUD_MISSING].fetch_add(1, Ordering::Relaxed);
+    } else {
+        return None;
     }
     // Every ten seconds: where the copies stand.
     static REPORT: Mutex<Option<std::time::Instant>> = Mutex::new(None);

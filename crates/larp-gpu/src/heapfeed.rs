@@ -799,9 +799,20 @@ impl Feed {
                 self.flush_pending(made)?;
             }
             let scratch_off = self.scratch.len();
-            self.scratch.resize(scratch_off + byte_len, 0);
-            // SAFETY: `scratch` is normal cached RAM of length `scratch_off + byte_len`.
-            take(from, unsafe { self.scratch.as_mut_ptr().add(scratch_off) }, byte_len);
+            self.scratch.reserve(byte_len);
+            // SAFETY: `scratch` has spare capacity for `byte_len` bytes, and
+            // `copy_known` writes all `byte_len` bytes before `set_len`.
+            let dst = unsafe { self.scratch.as_mut_ptr().add(scratch_off) };
+            if crate::safecopy::copy_known(from as *const u8, dst, byte_len) {
+                unsafe { self.scratch.set_len(scratch_off + byte_len) };
+            } else {
+                self.scratch.resize(scratch_off + byte_len, 0);
+                count(FAULTED, 1);
+                let into = &mut self.scratch[scratch_off..scratch_off + byte_len];
+                if !crate::host::read_title(from as *const u8, into) {
+                    into.fill(0);
+                }
+            }
             #[cfg(feature = "diagnostics")]
             if let Some(model) = &mut self.model {
                 model[from - start..to - start].copy_from_slice(&self.scratch[scratch_off..scratch_off + byte_len]);

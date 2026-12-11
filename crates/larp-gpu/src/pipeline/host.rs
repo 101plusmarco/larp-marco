@@ -569,11 +569,15 @@ pub(crate) struct HostPipeline {
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
     /// Its shaders, for reports of slow submissions.
-    pub(crate) name: String,
+    pub(crate) name: std::sync::Arc<str>,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    #[cfg(feature = "diagnostics")]
     pub(crate) state: String,
+    /// Precomputed shader-identity flags used by draw/hudless hot paths.
+    pub(crate) hud_radar_shader: bool,
+    pub(crate) hud_minimap_shader: bool,
+    pub(crate) native_frontend_shader: bool,
     /// The title's sample count and sample mask for it (1 and all enabled for
     /// compute): what the quad sample mask is compared with
     /// (`crate::draw::State::quad_class`).
@@ -585,6 +589,44 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+}
+
+impl HostPipeline {
+    #[inline]
+    pub(crate) fn state_str(&self) -> &str {
+        #[cfg(feature = "diagnostics")]
+        {
+            &self.state
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            ""
+        }
+    }
+}
+
+fn pipeline_shader_flags(stages: &[Stage]) -> (bool, bool, bool) {
+    let [fe_a, fe_b] = crate::hudless::INTERFACE_COMPOSITE;
+    let mut radar = false;
+    let mut minimap_a = false;
+    let mut minimap_b = false;
+    let mut frontend_a = false;
+    let mut frontend_b = false;
+    for s in stages {
+        let h = s.shader.hash.as_str();
+        if h == "2372f66e8b65736f" {
+            radar = true;
+        } else if h == "67e814f3c3be6dac" {
+            minimap_a = true;
+        } else if h == "46447d58f4954cd1" {
+            minimap_b = true;
+        } else if h == fe_a {
+            frontend_a = true;
+        } else if h == fe_b {
+            frontend_b = true;
+        }
+    }
+    (radar, minimap_a && minimap_b, frontend_a && frontend_b)
 }
 
 /// How [`with_rect_fallback`] ended.
@@ -899,17 +941,23 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let (hud_radar_shader, hud_minimap_shader, native_frontend_shader) =
+                pipeline_shader_flags(&bound);
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: std::sync::Arc::from(format!("{shaders:?}")),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                #[cfg(feature = "diagnostics")]
                 state: String::new(),
+                hud_radar_shader,
+                hud_minimap_shader,
+                native_frontend_shader,
                 samples: 1,
                 sample_mask: u32::MAX,
                 quad_stage: false,
@@ -956,17 +1004,23 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let (hud_radar_shader, hud_minimap_shader, native_frontend_shader) =
+                pipeline_shader_flags(&bound);
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: std::sync::Arc::from(format!("{shaders:?}")),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                #[cfg(feature = "diagnostics")]
                 state: String::new(),
+                hud_radar_shader,
+                hud_minimap_shader,
+                native_frontend_shader,
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
@@ -1083,20 +1137,26 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host pipeline: graphics state"
         );
+        let (hud_radar_shader, hud_minimap_shader, native_frontend_shader) =
+            pipeline_shader_flags(&bound);
         Some(HostPipeline {
             compute: false,
             mesh: false,
             pso,
             root,
             stages: bound,
-            name: format!("{shaders:?}"),
+            name: std::sync::Arc::from(format!("{shaders:?}")),
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
+            hud_radar_shader,
+            hud_minimap_shader,
+            native_frontend_shader,
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
+            #[cfg(feature = "diagnostics")]
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

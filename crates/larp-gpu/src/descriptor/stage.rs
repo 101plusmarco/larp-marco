@@ -1523,15 +1523,19 @@ fn take_kept(i: u32, generation: u32) -> Got {
         flags |= TEXTURE;
     }
     let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
-    let old = {
-        let mut ranged = RANGED.lock().unwrap_or_else(|e| e.into_inner());
-        let ranged = ranged.get_or_insert_with(Ranged::default);
+    let old = if kept.range.is_none() && held.as_ref().is_none_or(|k| k.range.is_none()) {
+        put_kept(e, &mut held, &kept, new, now)
+    } else {
+        let mut ranged_guard = RANGED.lock().unwrap_or_else(|e| e.into_inner());
+        let ranged = ranged_guard.get_or_insert_with(Ranged::default);
         // A change told while it was made (after the stamp) that meets it:
         // this bind uses it, no other finds it, and it ends now, counted as
         // moved ([`MOVED`]: the list that takes its word is taken again at
         // its next bind). (A change told after this look finds it in
         // `ranged` and clears the key.)
         if kept.range.is_some_and(|range| SEQ.load(SeqCst) != kept.stamp && met_since(kept.stamp, range)) {
+            drop(ranged_guard);
+            drop(held);
             moved_now();
             count(N::MetWhileMade);
             retire(Ended::Kept(kept.clone()));
@@ -1603,15 +1607,19 @@ fn take_entry(r: &Record, make: bool) -> Got {
         flags |= TEXTURE;
     }
     let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
-    let old = {
-        let mut ranged = RANGED_ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
-        let ranged = ranged.get_or_insert_with(Ranged::default);
+    let old = if kept.range.is_none() && held.as_ref().is_none_or(|k| k.range.is_none()) {
+        put_kept(e, &mut held, &kept, new, now)
+    } else {
+        let mut ranged_guard = RANGED_ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
+        let ranged = ranged_guard.get_or_insert_with(Ranged::default);
         // A change told while it was made (after the stamp) that meets it:
         // this bind uses it, no other finds it, and it ends now, counted as
         // moved ([`MOVED`]: the list that takes its word is taken again at
         // its next bind). (A change told after this look finds it in
         // `ranged` and clears the key.)
         if kept.range.is_some_and(|range| SEQ.load(SeqCst) != kept.stamp && met_since(kept.stamp, range)) {
+            drop(ranged_guard);
+            drop(held);
             moved_now();
             count(N::MetWhileMade);
             retire(Ended::Kept(kept.clone()));

@@ -6808,7 +6808,7 @@ impl State {
         crate::query::drawn(list, ran, || match crate::pipeline::host_pipeline(self.pipeline as This) {
             Some(p) if ran => format!(
                 "{}; {} colour targets, depth target {}",
-                if p.state.is_empty() { "no state" } else { &p.state },
+                if p.state_str().is_empty() { "no state" } else { p.state_str() },
                 self.targets.len(),
                 self.depth != 0
             ),
@@ -6833,19 +6833,20 @@ impl State {
             return None;
         }
         let &[target] = self.targets.as_slice() else { return None };
+        let [viewport] = self.viewports.as_slice() else { return None };
+        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 3840.0, 2160.0) {
+            return None;
+        }
         let resource = crate::resource::host_copy_made(target as This)?;
         // SAFETY: the shared host copy remains live for this query.
         let desc = unsafe { resource.texture.GetDesc() };
-        let [viewport] = self.viewports.as_slice() else { return None };
-        if (desc.Width, desc.Height, desc.Format.0) != (3840, 2160, 28)
-            || (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 3840.0, 2160.0)
-        {
+        if (desc.Width, desc.Height, desc.Format.0) != (3840, 2160, 28) {
             return None;
         }
         let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
         // A stencil quad begins the radar background group. Identify its
         // geometry as well as its shader, since menus use the same shader.
-        if pipeline.stages.iter().any(|s| s.shader.hash == "2372f66e8b65736f") {
+        if pipeline.hud_radar_shader {
             self.hud_radar_group = (|| {
                 let Root::Table(table) = self.roots_ref(false).first()? else { return None };
                 let View::Constant(address, 768) = crate::descriptor::view(*table)? else { return None };
@@ -6857,9 +6858,7 @@ impl State {
             })().is_some_and(|matched| matched) as u8;
         }
         let minimap = (|| {
-            if !pipeline.stages.iter().any(|s| s.shader.hash == "67e814f3c3be6dac")
-                || !pipeline.stages.iter().any(|s| s.shader.hash == "46447d58f4954cd1")
-            {
+            if !pipeline.hud_minimap_shader {
                 return None;
             }
             let Root::Table(table) = self.roots_ref(false).first()? else { return None };
@@ -6891,9 +6890,7 @@ impl State {
             return None;
         }
         let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
-        if !pipeline.stages.iter().any(|stage| stage.shader.hash == "0602c2384acbb3b2")
-            || !pipeline.stages.iter().any(|stage| stage.shader.hash == "a78d088fa55aa495")
-        {
+        if !pipeline.native_frontend_shader {
             return None;
         }
         let Root::Table(table) = self.roots_ref(false).first()? else {
