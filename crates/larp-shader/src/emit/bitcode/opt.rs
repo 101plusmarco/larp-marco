@@ -490,6 +490,8 @@ impl Module {
                 }
                 if passes & LOADS != 0 {
                     changed |= self.coalesce_raw_loads(effects);
+                    changed |= self.coalesce_raw_stores(effects);
+                    changed |= self.upgrade_raw_alignments();
                 }
                 let mut reached = None;
                 if passes & FOLD != 0 {
@@ -1077,6 +1079,122 @@ impl Module {
                     _ => {}
                 }
                 match op {
+                    Bin::Add => {
+                        let (other, k_outer) = match (ka, kb) {
+                            (None, Some(k)) => (a, k),
+                            (Some(k), None) => (b, k),
+                            _ => return None,
+                        };
+                        if let V::Inst(j) = other {
+                            match self.insts[j as usize].op {
+                                Op::Bin(Bin::Add, x, y) => {
+                                    let inner = match (self.int_k(x), self.int_k(y)) {
+                                        (None, Some((_, k_inner))) => Some((x, k_inner)),
+                                        (Some((_, k_inner)), None) => Some((y, k_inner)),
+                                        _ => None,
+                                    };
+                                    if let Some((base, k_inner)) = inner {
+                                        let combined = k_outer.wrapping_add(k_inner) & all;
+                                        if combined == 0 {
+                                            return Some(base);
+                                        }
+                                        let kc = self.k(ty, bits, combined);
+                                        self.insts[i as usize].op = Op::Bin(Bin::Add, base, kc);
+                                        *changed = true;
+                                    }
+                                }
+                                Op::Bin(Bin::Sub, x, y) => {
+                                    if let Some((_, k_inner)) = self.int_k(y) {
+                                        let combined = k_outer.wrapping_sub(k_inner) & all;
+                                        if combined == 0 {
+                                            return Some(x);
+                                        }
+                                        let kc = self.k(ty, bits, combined);
+                                        self.insts[i as usize].op = Op::Bin(Bin::Add, x, kc);
+                                        *changed = true;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        None
+                    }
+                    Bin::Sub => {
+                        if a == b && !self.is_undef(a) {
+                            return Some(self.k(ty, bits, 0));
+                        }
+                        if let Some(k_outer) = kb
+                            && let V::Inst(j) = a
+                        {
+                            match self.insts[j as usize].op {
+                                Op::Bin(Bin::Add, x, y) => {
+                                    let inner = match (self.int_k(x), self.int_k(y)) {
+                                        (None, Some((_, k_inner))) => Some((x, k_inner)),
+                                        (Some((_, k_inner)), None) => Some((y, k_inner)),
+                                        _ => None,
+                                    };
+                                    if let Some((base, k_inner)) = inner {
+                                        let combined = k_inner.wrapping_sub(k_outer) & all;
+                                        if combined == 0 {
+                                            return Some(base);
+                                        }
+                                        let kc = self.k(ty, bits, combined);
+                                        self.insts[i as usize].op = Op::Bin(Bin::Add, base, kc);
+                                        *changed = true;
+                                    }
+                                }
+                                Op::Bin(Bin::Sub, x, y) => {
+                                    if let Some((_, k_inner)) = self.int_k(y) {
+                                        let combined = k_inner.wrapping_add(k_outer) & all;
+                                        if combined == 0 {
+                                            return Some(x);
+                                        }
+                                        let kc = self.k(ty, bits, combined);
+                                        self.insts[i as usize].op = Op::Bin(Bin::Sub, x, kc);
+                                        *changed = true;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        None
+                    }
+                    Bin::Mul => {
+                        let (other, k) = match (ka, kb) {
+                            (None, Some(k)) => (a, k),
+                            (Some(k), None) => (b, k),
+                            _ => return None,
+                        };
+                        if k > 1 && k.is_power_of_two() {
+                            let shift = u64::from(k.trailing_zeros());
+                            let ks = self.k(ty, bits, shift);
+                            self.insts[i as usize].op = Op::Bin(Bin::Shl, other, ks);
+                            *changed = true;
+                        }
+                        None
+                    }
+                    Bin::Shl | Bin::LShr => {
+                        if let Some(k_outer) = kb
+                            && k_outer < u64::from(bits)
+                            && let V::Inst(j) = a
+                            && let Op::Bin(inner_op, x, y) = self.insts[j as usize].op
+                            && inner_op == op
+                            && let Some((_, k_inner)) = self.int_k(y)
+                            && k_inner < u64::from(bits)
+                        {
+                            let total = k_inner.saturating_add(k_outer);
+                            if total >= u64::from(bits) {
+                                if !self.is_undef(x) {
+                                    return Some(self.k(ty, bits, 0));
+                                }
+                            } else {
+                                let kt = self.k(ty, bits, total);
+                                self.insts[i as usize].op = Op::Bin(op, x, kt);
+                                *changed = true;
+                            }
+                        }
+                        None
+                    }
                     Bin::UDiv => {
                         if let Some(k) = kb
                             && k > 1
@@ -1179,6 +1297,33 @@ impl Module {
                         if is_not_of(self, b, a) || is_not_of(self, a, b) {
                             return Some(self.k(ty, bits, 0));
                         }
+                        let const_side = match (ka, kb) {
+                            (None, Some(k)) => Some((a, k)),
+                            (Some(k), None) => Some((b, k)),
+                            _ => None,
+                        };
+                        if let Some((other, k_outer)) = const_side
+                            && let V::Inst(j) = other
+                            && let Op::Bin(Bin::And, x, y) = self.insts[j as usize].op
+                        {
+                            let inner = match (self.int_k(x), self.int_k(y)) {
+                                (None, Some((_, k_inner))) => Some((x, k_inner)),
+                                (Some((_, k_inner)), None) => Some((y, k_inner)),
+                                _ => None,
+                            };
+                            if let Some((base, k_inner)) = inner {
+                                let combined = (k_outer & k_inner) & all;
+                                if combined == 0 {
+                                    return Some(self.k(ty, bits, 0));
+                                }
+                                if combined == k_inner {
+                                    return Some(other);
+                                }
+                                let kc = self.k(ty, bits, combined);
+                                self.insts[i as usize].op = Op::Bin(Bin::And, base, kc);
+                                *changed = true;
+                            }
+                        }
                         None
                     }
                     Bin::Or => {
@@ -1228,6 +1373,33 @@ impl Module {
                         };
                         if is_not_of(self, b, a) || is_not_of(self, a, b) {
                             return Some(self.k(ty, bits, all));
+                        }
+                        let const_side = match (ka, kb) {
+                            (None, Some(k)) => Some((a, k)),
+                            (Some(k), None) => Some((b, k)),
+                            _ => None,
+                        };
+                        if let Some((other, k_outer)) = const_side
+                            && let V::Inst(j) = other
+                            && let Op::Bin(Bin::Or, x, y) = self.insts[j as usize].op
+                        {
+                            let inner = match (self.int_k(x), self.int_k(y)) {
+                                (None, Some((_, k_inner))) => Some((x, k_inner)),
+                                (Some((_, k_inner)), None) => Some((y, k_inner)),
+                                _ => None,
+                            };
+                            if let Some((base, k_inner)) = inner {
+                                let combined = (k_outer | k_inner) & all;
+                                if combined == all {
+                                    return Some(self.k(ty, bits, all));
+                                }
+                                if combined == k_inner {
+                                    return Some(other);
+                                }
+                                let kc = self.k(ty, bits, combined);
+                                self.insts[i as usize].op = Op::Bin(Bin::Or, base, kc);
+                                *changed = true;
+                            }
                         }
                         None
                     }
@@ -2508,6 +2680,290 @@ impl Module {
                     insts[u as usize].op = Op::Extract(V::Inst(target), lane);
                 }
             }
+        }
+        true
+    }
+
+    /// True if `h` is a raw buffer handle whose base GPU address is provably
+    /// at least 16-byte aligned (`SLOT_TABLES`/`SHIFTS`/`STRIDES`/`MEMORY` or
+    /// `heap_view_slot()` raw SRV/UAV).
+    fn is_16b_aligned_raw_handle(&self, h: V, ff: &FixedFuncs, heap_fn: Option<u32>) -> bool {
+        if self.coalesce_handle_kind(h, ff, heap_fn).is_some() {
+            return true;
+        }
+        let Some(annotate_fn) = ff.annotate else { return false };
+        let Some(heap_fn) = heap_fn else { return false };
+        let V::Inst(a) = h else { return false };
+        let Op::Call(f, args) = &self.insts[a as usize].op else { return false };
+        if *f != annotate_fn {
+            return false;
+        }
+        let V::Inst(raw_i) = *args.get(1).unwrap_or(&V::Const(u32::MAX)) else { return false };
+        let Op::Call(mf, made) = &self.insts[raw_i as usize].op else { return false };
+        if *mf != heap_fn || self.int_k(*made.get(2).unwrap_or(&V::Const(u32::MAX))) != Some((1, 0)) {
+            return false;
+        }
+        let V::Const(props) = *args.get(2).unwrap_or(&V::Inst(u32::MAX)) else { return false };
+        let Const::Aggregate(fields) = &self.consts[props as usize].1 else { return false };
+        let props0 = match fields.first().map(|&c| &self.consts[c as usize].1) {
+            Some(Const::Int(x)) => *x as u64 & 0xffff_ffff,
+            _ => return false,
+        };
+        // Raw UAV (`11 | 0x1000`) on `heap_view_slot()` (`FirstElement = 0`, 64 KiB aligned).
+        if props0 != (11 | 0x1000) {
+            return false;
+        }
+        let heap_slot = u64::from(heap_view_slot());
+        let mut idx = *made.get(1).unwrap_or(&V::Const(u32::MAX));
+        if let V::Inst(u) = idx
+            && let Op::Call(uf, uargs) = &self.insts[u as usize].op
+            && let Some((x, y)) = self.umin_args(*uf, uargs)
+        {
+            if self.int_k(y).is_some_and(|(_, lim)| lim >= heap_slot) {
+                idx = x;
+            } else if self.int_k(x).is_some_and(|(_, lim)| lim >= heap_slot) {
+                idx = y;
+            }
+        }
+        self.int_k(idx) == Some((32, heap_slot))
+    }
+
+    /// Propagates provable 8/16-byte alignment (`known_align`) to multi-dword
+    /// `rawBufferLoad.*` and `rawBufferStore.*` calls whose handle base is
+    /// provably 16-byte aligned, letting GPU compilers emit `LDG.E.64/128` and
+    /// `STG.E.64/128` instead of splitting into 32-bit accesses.
+    fn upgrade_raw_alignments(&mut self) -> bool {
+        let mut raw_load_fns = [None::<u32>; 2];
+        let mut raw_store_fns = [None::<u32>; 2];
+        let mut heap_fn = None;
+        for (i, f) in self.funcs.iter().enumerate() {
+            match f.name.as_str() {
+                "dx.op.rawBufferLoad.i32" => raw_load_fns[0] = Some(i as u32),
+                "dx.op.rawBufferLoad.f32" => raw_load_fns[1] = Some(i as u32),
+                "dx.op.rawBufferStore.i32" => raw_store_fns[0] = Some(i as u32),
+                "dx.op.rawBufferStore.f32" => raw_store_fns[1] = Some(i as u32),
+                "dx.op.createHandleFromHeap" => heap_fn = Some(i as u32),
+                _ => {}
+            }
+        }
+        if raw_load_fns.iter().all(Option::is_none) && raw_store_fns.iter().all(Option::is_none) {
+            return false;
+        }
+        let ff = self.fixed_funcs();
+        let reached = self.reached();
+        let mut updates: Vec<(u32, usize, u32)> = Vec::new();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &id in &blk.body {
+                let Op::Call(f, args) = &self.insts[id as usize].op else {
+                    continue;
+                };
+                let (mask_idx, align_idx) = if raw_load_fns.contains(&Some(*f)) && args.len() == 6 {
+                    if self.int_k(args[0]) != Some((32, 139)) {
+                        continue;
+                    }
+                    (4usize, 5usize)
+                } else if raw_store_fns.contains(&Some(*f)) && args.len() == 10 {
+                    if self.int_k(args[0]) != Some((32, 140)) {
+                        continue;
+                    }
+                    (8usize, 9usize)
+                } else {
+                    continue;
+                };
+                if !self.is_undef(args[3]) {
+                    continue;
+                }
+                let Some((8, mask)) = self.int_k(args[mask_idx]) else {
+                    continue;
+                };
+                if mask <= 1 {
+                    continue;
+                }
+                let orig_align = self.int_k(args[align_idx]).map_or(4, |(_, a)| a as u32);
+                if orig_align >= 16 {
+                    continue;
+                }
+                if !self.is_16b_aligned_raw_handle(args[1], &ff, heap_fn) {
+                    continue;
+                }
+                let prov = self.known_align(args[2], 12);
+                let new_align = if prov >= 16 {
+                    16
+                } else if prov >= 8 {
+                    8
+                } else {
+                    4
+                };
+                if new_align > orig_align {
+                    updates.push((id, align_idx, new_align));
+                }
+            }
+        }
+        if updates.is_empty() {
+            return false;
+        }
+        for (id, align_idx, new_align) in updates {
+            let a_val = self.i32(new_align);
+            if let Op::Call(_, args) = &mut self.insts[id as usize].op {
+                args[align_idx] = a_val;
+            }
+        }
+        true
+    }
+
+    /// Guarded same-BB coalescing of adjacent scalar `rawBufferStore.i32(mask=1)`
+    /// calls on provably 16-byte aligned non-straddling raw UAV handles into
+    /// 2/3/4-dword vector stores (`mask = 3/7/15`) with upgraded alignment.
+    fn coalesce_raw_stores(&mut self, effects: &[Effect]) -> bool {
+        let Some(raw_store_i32_fn) = self
+            .funcs
+            .iter()
+            .position(|f| f.name == "dx.op.rawBufferStore.i32")
+            .map(|i| i as u32)
+        else {
+            return false;
+        };
+        let ff = self.fixed_funcs();
+        let heap_fn = self
+            .funcs
+            .iter()
+            .position(|f| f.name == "dx.op.createHandleFromHeap")
+            .map(|i| i as u32);
+        let reached = self.reached();
+
+        #[derive(Clone, Copy)]
+        struct StoreCand {
+            id: u32,
+            handle: V,
+            off: V,
+            base: Option<V>,
+            delta: u32,
+            val: V,
+            orig_align: u32,
+        }
+
+        let mut merged: Vec<(u32, V, [V; 4], usize, u8, u32)> = Vec::new();
+        let mut drop_ids = vec![false; self.insts.len()];
+        let mut run: Vec<StoreCand> = Vec::new();
+
+        let flush_run = |m: &Self,
+                         run: &mut Vec<StoreCand>,
+                         merged: &mut Vec<(u32, V, [V; 4], usize, u8, u32)>,
+                         drop_ids: &mut [bool]| {
+            if run.len() < 2 {
+                run.clear();
+                return;
+            }
+            let mut i = 0usize;
+            while i < run.len() {
+                let c0 = run[i];
+                if m.known_u32_max(c0.off, 12) > 0x7fff_ffc0
+                    || c0.base.is_some_and(|b| m.known_align(b, 12) < 16)
+                {
+                    i += 1;
+                    continue;
+                }
+                let mut n = 1usize;
+                while i + n < run.len() && n < 4 {
+                    if (c0.delta % 16) + 4 * (n as u32 + 1) > 16 {
+                        break;
+                    }
+                    let next = run[i + n];
+                    if next.handle == c0.handle
+                        && next.base == c0.base
+                        && next.delta == c0.delta.wrapping_add(4 * n as u32)
+                    {
+                        n += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if n >= 2 {
+                    // Place the merged store at the LAST store's position so every
+                    // operand value (`val`) and `c0.off` are already defined before it.
+                    let last_id = run[i + n - 1].id;
+                    let mut vals = [c0.val; 4];
+                    for k in 0..n {
+                        vals[k] = run[i + k].val;
+                        if k + 1 < n {
+                            drop_ids[run[i + k].id as usize] = true;
+                        }
+                    }
+                    let prov_align = m.known_align(c0.off, 12).max(c0.orig_align);
+                    let new_align = if prov_align >= 16 {
+                        16
+                    } else if prov_align >= 8 {
+                        8
+                    } else {
+                        4
+                    };
+                    merged.push((last_id, c0.off, vals, n, (1u8 << n) - 1, new_align));
+                    i += n;
+                } else {
+                    i += 1;
+                }
+            }
+            run.clear();
+        };
+
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            run.clear();
+            for &id in &blk.body {
+                let op = &self.insts[id as usize].op;
+                if let Op::Call(f, args) = op
+                    && *f == raw_store_i32_fn
+                    && args.len() == 10
+                    && self.int_k(args[0]) == Some((32, 140))
+                    && self.is_undef(args[3])
+                    && self.int_k(args[8]) == Some((8, 1))
+                    && self.is_16b_aligned_raw_handle(args[1], &ff, heap_fn)
+                {
+                    let orig_align = self.int_k(args[9]).map_or(4, |(_, a)| a as u32);
+                    let (base, delta) = self.decompose_raw_offset(args[2]);
+                    run.push(StoreCand {
+                        id,
+                        handle: args[1],
+                        off: args[2],
+                        base,
+                        delta,
+                        val: args[4],
+                        orig_align,
+                    });
+                    continue;
+                }
+                // Any other memory read/write or side-effecting instruction flushes the store run.
+                if self.class(effects, id) != Effect::Pure {
+                    flush_run(self, &mut run, &mut merged, &mut drop_ids);
+                }
+            }
+            flush_run(self, &mut run, &mut merged, &mut drop_ids);
+        }
+
+        if merged.is_empty() {
+            return false;
+        }
+        let i32t = self.int(32);
+        let iu = self.undef(i32t);
+        for (last_id, first_off, vals, n, new_mask, new_align) in merged {
+            let m_val = self.i8(new_mask);
+            let a_val = self.i32(new_align);
+            if let Op::Call(_, args) = &mut self.insts[last_id as usize].op {
+                args[2] = first_off;
+                for k in 0..4 {
+                    args[4 + k] = if k < n { vals[k] } else { iu };
+                }
+                args[8] = m_val;
+                args[9] = a_val;
+            }
+        }
+        for blk in &mut self.blocks {
+            blk.body.retain(|&id| !drop_ids[id as usize]);
         }
         true
     }

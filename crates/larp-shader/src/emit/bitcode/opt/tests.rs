@@ -3096,3 +3096,166 @@ fn licm_hoists_invariant_host_table_handle_chain_and_keeps_variant_and_lanes_in_
     assert!(in_header(next), "loop-variant increment must stay in loop header");
     m.write();
 }
+
+#[test]
+fn simplify_folds_integer_constant_chains_and_pow2_mul() {
+    let mut k = kit();
+    let (k0, k2, k3, k4, k12, k16, kff, kf0) = (
+        k.m.i32(0),
+        k.m.i32(2),
+        k.m.i32(3),
+        k.m.i32(4),
+        k.m.i32(12),
+        k.m.i32(16),
+        k.m.i32(0xff),
+        k.m.i32(0xf0),
+    );
+    let x = k.m.call(k.b, k.reads, vec![k0, k0]);
+
+    let add_chain = {
+        let a = k.m.bin(k.b, Bin::Add, x, k4);
+        k.m.bin(k.b, Bin::Add, a, k12)
+    };
+    let sub_cancel = k.m.bin(k.b, Bin::Sub, x, x);
+    let mul_pow2 = k.m.bin(k.b, Bin::Mul, x, k16);
+    let and_chain = {
+        let a = k.m.bin(k.b, Bin::And, x, kff);
+        k.m.bin(k.b, Bin::And, a, kf0)
+    };
+    let shl_chain = {
+        let a = k.m.bin(k.b, Bin::Shl, x, k2);
+        k.m.bin(k.b, Bin::Shl, a, k3)
+    };
+    k.m.call(k.b, k.writes, vec![add_chain, sub_cancel]);
+    k.m.call(k.b, k.writes, vec![mul_pow2, and_chain]);
+    k.m.call(k.b, k.writes, vec![shl_chain, k0]);
+    k.m.terminate(k.b, Term::Ret);
+
+    k.m.optimise(FOLD | DEAD);
+
+    let inst_op = |v: V| -> &Op {
+        let V::Inst(id) = v else { panic!("expected inst") };
+        &k.m.insts[id as usize].op
+    };
+    assert!(
+        matches!(inst_op(add_chain), Op::Bin(Bin::Add, a, c) if *a == x && k.m.int_k(*c) == Some((32, 16))),
+        "(x + 4) + 12 must fold to x + 16"
+    );
+    assert_eq!(stores(&k.m, k.b)[0][1], k0, "x - x must fold to 0");
+    assert!(
+        matches!(inst_op(mul_pow2), Op::Bin(Bin::Shl, a, c) if *a == x && k.m.int_k(*c) == Some((32, 4))),
+        "x * 16 must strength-reduce to x << 4"
+    );
+    assert!(
+        matches!(inst_op(and_chain), Op::Bin(Bin::And, a, c) if *a == x && k.m.int_k(*c) == Some((32, 0xf0))),
+        "(x & 0xff) & 0xf0 must fold to x & 0xf0"
+    );
+    assert!(
+        matches!(inst_op(shl_chain), Op::Bin(Bin::Shl, a, c) if *a == x && k.m.int_k(*c) == Some((32, 5))),
+        "(x << 2) << 3 must fold to x << 5"
+    );
+    k.m.write();
+}
+
+#[test]
+fn upgrade_raw_alignments_and_coalesce_raw_stores() {
+    let mut m = Module::default();
+    let void = m.void();
+    let i1t = m.int(1);
+    let i8t = m.int(8);
+    let i32t = m.int(32);
+    let ptr_i8 = m.ptr(i8t);
+    let handle_ty = m.named_struct("dx.types.Handle", vec![ptr_i8]);
+    let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+    let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+    let res_ret = m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+
+    let main_ty = m.func_ty(void, vec![]);
+    m.ptr(main_ty);
+    m.function("main", main_ty, None, true);
+
+    let binding_ty = m.func_ty(handle_ty, vec![i32t, bind_ty, i32t, i1t]);
+    m.ptr(binding_ty);
+    let binding_fn = m.function("dx.op.createHandleFromBinding", binding_ty, Some(Attr::ReadNone), false);
+    let annotate_ty = m.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]);
+    m.ptr(annotate_ty);
+    let annotate_fn = m.function("dx.op.annotateHandle", annotate_ty, Some(Attr::ReadNone), false);
+    let raw_load_ty = m.func_ty(res_ret, vec![i32t, handle_ty, i32t, i32t, i8t, i32t]);
+    m.ptr(raw_load_ty);
+    let raw_load_fn = m.function("dx.op.rawBufferLoad.i32", raw_load_ty, Some(Attr::ReadOnly), false);
+    let raw_store_ty = m.func_ty(void, vec![i32t, handle_ty, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
+    m.ptr(raw_store_ty);
+    let raw_store_fn = m.function("dx.op.rawBufferStore.i32", raw_store_ty, Some(Attr::NoUnwind), false);
+    let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+    m.ptr(tid_ty);
+    let tid_fn = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+
+    let b = m.new_block();
+    let (k0, k4, k8, k12, k16) = (m.i32(0), m.i32(4), m.i32(8), m.i32(12), m.i32(16));
+    let iu = m.undef(i32t);
+    let no = m.bool(false);
+    let mask1 = m.i8(1);
+    let mask15 = m.i8(15);
+
+    let slot_mem = m.i32(u32::from(SLOT_MEMORY));
+    let space = m.i32(ROOT_CBV_SPACE);
+    let srv_cls = m.i8(0);
+    let bind_c = m.aggregate(bind_ty, &[slot_mem, slot_mem, space, srv_cls]);
+    let props_c = m.aggregate(props_ty, &[k0, k0]);
+    let (op_bind, op_ann, op_tid, op_load, op_store, kff) =
+        (m.i32(217), m.i32(216), m.i32(93), m.i32(139), m.i32(140), m.i32(0xff));
+    let raw_h = m.call(b, binding_fn, vec![op_bind, bind_c, slot_mem, no]);
+    let mem_h = m.call(b, annotate_fn, vec![op_ann, raw_h, props_c]);
+
+    // Bounded 16-byte aligned base offset: (tid & 0xFF) << 4.
+    let tid = m.call(b, tid_fn, vec![op_tid, k0]);
+    let clamped = m.bin(b, Bin::And, tid, kff);
+    let base = m.bin(b, Bin::Shl, clamped, k4);
+
+    // 1. Multi-dword load emitted with align=4 must upgrade to align=16.
+    let loaded = m.call(b, raw_load_fn, vec![op_load, mem_h, base, iu, mask15, k4]);
+    let v0 = m.extract(b, loaded, 0);
+    let v1 = m.extract(b, loaded, 1);
+    let v2 = m.extract(b, loaded, 2);
+    let v3 = m.extract(b, loaded, 3);
+
+    // 2. Four adjacent scalar stores to [base+16, +20, +24, +28] must coalesce
+    //    into one mask=15, align=16 store.
+    let off0 = m.bin(b, Bin::Add, base, k16);
+    let off1 = m.bin(b, Bin::Add, off0, k4);
+    let off2 = m.bin(b, Bin::Add, off0, k8);
+    let off3 = m.bin(b, Bin::Add, off0, k12);
+    m.call(b, raw_store_fn, vec![op_store, mem_h, off0, iu, v0, iu, iu, iu, mask1, k4]);
+    m.call(b, raw_store_fn, vec![op_store, mem_h, off1, iu, v1, iu, iu, iu, mask1, k4]);
+    m.call(b, raw_store_fn, vec![op_store, mem_h, off2, iu, v2, iu, iu, iu, mask1, k4]);
+    m.call(b, raw_store_fn, vec![op_store, mem_h, off3, iu, v3, iu, iu, iu, mask1, k4]);
+    m.terminate(b, Term::Ret);
+
+    m.optimise(ALL);
+
+    // Check load alignment upgraded to 16.
+    let load_align = m.blocks[b]
+        .body
+        .iter()
+        .find_map(|&id| match &m.insts[id as usize].op {
+            Op::Call(f, args) if m.funcs[*f as usize].name == "dx.op.rawBufferLoad.i32" => {
+                m.int_k(args[5]).map(|(_, a)| a)
+            }
+            _ => None,
+        });
+    assert_eq!(load_align, Some(16), "16-byte aligned rawBufferLoad(mask=15) must upgrade align to 16");
+
+    // Check 4 scalar stores coalesced into 1 mask=15, align=16 store.
+    let store_calls: Vec<(Option<u64>, Option<u64>)> = m.blocks[b]
+        .body
+        .iter()
+        .filter_map(|&id| match &m.insts[id as usize].op {
+            Op::Call(f, args) if m.funcs[*f as usize].name == "dx.op.rawBufferStore.i32" => {
+                Some((m.int_k(args[8]).map(|(_, x)| x), m.int_k(args[9]).map(|(_, x)| x)))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(store_calls, vec![(Some(15), Some(16))], "4 adjacent scalar stores must coalesce into mask=15, align=16");
+    m.write();
+}
