@@ -6,7 +6,7 @@
 //! guards).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::RwLock;
 
 struct Views {
     /// By address: bytes, the section's handle, the offset in it.
@@ -20,7 +20,7 @@ struct Views {
     by_bytes: BTreeMap<(usize, u64), BTreeSet<usize>>,
 }
 
-static VIEWS: Mutex<Views> = Mutex::new(Views { views: BTreeMap::new(), by_bytes: BTreeMap::new() });
+static VIEWS: RwLock<Views> = RwLock::new(Views { views: BTreeMap::new(), by_bytes: BTreeMap::new() });
 
 /// The unit of [`Views::by_bytes`]: the write guards' block.
 const ALIAS_BLOCK: usize = 64 << 10;
@@ -50,7 +50,7 @@ impl Views {
 /// The other addresses (block starts) whose views show the same section
 /// bytes as the block at `block` (a block start), if a view holds it.
 pub(crate) fn aliases_of_block(block: usize) -> Vec<usize> {
-    let v = views();
+    let v = views_read();
     let Some((&base, &(_, section, offset))) = v.views.range(..=block).next_back().filter(|(b, w)| **b + w.0 > block)
     else {
         return Vec::new();
@@ -74,7 +74,7 @@ pub(crate) fn aliases_of_range(
     fewer_than: usize,
     mut each: impl FnMut(usize),
 ) {
-    let v = views();
+    let v = views_read();
     let first = at / ALIAS_BLOCK;
     let end = at.saturating_add(len).div_ceil(ALIAS_BLOCK);
     // The view the last block lay in: its base and (bytes, section, offset).
@@ -103,15 +103,19 @@ pub(crate) fn aliases_of_range(
     }
 }
 
-fn views() -> std::sync::MutexGuard<'static, Views> {
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner())
+fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
+    VIEWS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
+    VIEWS.write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     {
-        let mut v = views();
+        let mut v = views_write();
         if let Some(old) = v.views.insert(at, (len, section, offset)) {
             v.index(at, old, false);
         }
@@ -127,7 +131,7 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
 pub(crate) fn views_gone(at: usize, len: usize) {
-    let mut v = views();
+    let mut v = views_write();
     if v.views.is_empty() {
         return;
     }
@@ -146,7 +150,7 @@ pub(crate) fn views_gone(at: usize, len: usize) {
 /// in place). Holds only while the caller excludes changes of the mapping
 /// over the range (`crate::watch::title_memory_reading_now`).
 pub(crate) fn shown(at: usize, len: usize) -> bool {
-    let v = views();
+    let v = views_read();
     let end = at + len.max(1);
     let Some((&base, &(bytes, ..))) = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at) else {
         return false;
@@ -168,7 +172,7 @@ mod tests {
     /// Maps `[at, at + len)` as a view of `section` from `offset`, as
     /// [`title_memory_view`] does, without telling the write guards.
     fn map(at: usize, len: usize, section: usize, offset: u64) {
-        let mut v = views();
+        let mut v = views_write();
         if let Some(old) = v.views.insert(at, (len, section, offset)) {
             v.index(at, old, false);
         }

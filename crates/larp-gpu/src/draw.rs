@@ -2153,11 +2153,7 @@ fn view_bias(
     if blocks.iter().any(|b| b.start <= address && address - b.start < b.len) {
         return (address & 15) as u32;
     }
-    find(address).map_or(0, |s| {
-        // SAFETY: a live buffer.
-        let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-        ((s.gpu(address) - base) & 15) as u32
-    })
+    find(address).map_or(0, |s| (s.offset(address) & 15) as u32)
 }
 
 /// Brings a root shader resource view at `address` in `shadow` up to date
@@ -2975,21 +2971,48 @@ impl State {
         if crate::host::host().is_none() {
             return;
         }
-        self.target_handles.clear();
-        self.target_handles.extend_from_slice(handles);
-        self.depth_handle = depth;
-        self.targets_set = true;
-        self.target_views.clear();
+        let mut next_views = [None; 8];
+        let mut next_len = 0usize;
+        let mut overflow = Vec::new();
         for &h in handles {
             match crate::descriptor::rtv_record(h) {
-                Some(record) => self.target_views.push(record),
+                Some(record) => {
+                    if next_len < next_views.len() {
+                        next_views[next_len] = Some(record);
+                        next_len += 1;
+                    } else {
+                        overflow.push(record);
+                    }
+                }
                 None => once!(
                     handle = format_args!("{h:#x}"),
                     "render target: no recorded view"
                 ),
             }
         }
-        self.depth_view = crate::descriptor::dsv_record(depth);
+        let next_depth = crate::descriptor::dsv_record(depth);
+        let same = self.targets_set
+            && overflow.is_empty()
+            && self.target_views.len() == next_len
+            && self.depth_view == next_depth
+            && self
+                .target_views
+                .iter()
+                .zip(next_views[..next_len].iter())
+                .all(|(a, b)| Some(*a) == *b);
+        self.target_handles.clear();
+        self.target_handles.extend_from_slice(handles);
+        self.depth_handle = depth;
+        if same {
+            return;
+        }
+        self.targets_set = true;
+        self.target_views.clear();
+        for record in next_views[..next_len].iter().flatten() {
+            self.target_views.push(*record);
+        }
+        self.target_views.extend_from_slice(&overflow);
+        self.depth_view = next_depth;
         if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
             crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
         }
@@ -3922,9 +3945,7 @@ impl State {
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::SLOTS_ROOT_UAVS, 1);
                 self.dynamic.push((key.0, index, 1));
                 if let Some((a, s)) = &shadow {
-                    // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                    let offset = s.gpu(*a) - base;
+                    let offset = s.offset(*a);
                     // Raw views start on 16 bytes: from the 16 bytes
                     // below, and the shader adds the rest to its offsets
                     // (`larp_shader::emit::USER_VIEW_BIAS`).
@@ -4003,9 +4024,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             crate::copystat::ROOT_WINDOW_REACH.note(s.window(), size, left);
             refresh_root_srv(list, &s, address, size, left);
-            // SAFETY: a live buffer.
-            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-            (s.gpu(address), s.gpu(address) - base)
+            (s.gpu(address), s.offset(address))
         };
         match (biased, offset & 15) {
             (true, bias) => Some(gpu - bias),
@@ -5356,32 +5375,28 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = self.prepare_for(list, false, true)
-            && match list.list.cast::<ID3D12GraphicsCommandList6>() {
-                Ok(l6) => {
-                    #[cfg(feature = "diagnostics")]
-                    list.note_op(|| self.op_text(format!("mesh {x}"), false));
-                    #[cfg(not(feature = "diagnostics"))]
-                    list.note_program(|| self.program_text("mesh"));
-                    #[cfg(feature = "diagnostics")]
-                    self.draw_bytes(list, None);
-                    #[cfg(feature = "diagnostics")]
-                    let cells = self.cells_before(list);
-                    #[cfg(feature = "diagnostics")]
-                    let recorded = self.record_before(list, false, || format!("mesh {x}"));
-                    // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x, 1, 1) };
-                    #[cfg(feature = "diagnostics")]
-                    crate::passrec::after(list, recorded);
-                    #[cfg(feature = "diagnostics")]
-                    self.cells_after(list, cells);
-                    #[cfg(feature = "diagnostics")]
-                    self.note_views(list, false, None);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
-                    true
-                }
-                Err(_) => false,
-            };
+        let ran = self.prepare_for(list, false, true) && {
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| self.op_text(format!("mesh {x}"), false));
+            #[cfg(not(feature = "diagnostics"))]
+            list.note_program(|| self.program_text("mesh"));
+            #[cfg(feature = "diagnostics")]
+            self.draw_bytes(list, None);
+            #[cfg(feature = "diagnostics")]
+            let cells = self.cells_before(list);
+            #[cfg(feature = "diagnostics")]
+            let recorded = self.record_before(list, false, || format!("mesh {x}"));
+            // SAFETY: an open list with everything set (`list7` inherits `ID3D12GraphicsCommandList6`).
+            unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            #[cfg(feature = "diagnostics")]
+            crate::passrec::after(list, recorded);
+            #[cfg(feature = "diagnostics")]
+            self.cells_after(list, cells);
+            #[cfg(feature = "diagnostics")]
+            self.note_views(list, false, None);
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+            true
+        };
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);

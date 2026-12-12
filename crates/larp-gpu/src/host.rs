@@ -57,8 +57,10 @@ const TARGET_SLOTS: u32 = D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT;
 /// once. The heaps are released when the thread ends; the host device,
 /// static, outlives them.
 struct TargetViews {
-    rtvs: ID3D12DescriptorHeap,
-    dsvs: ID3D12DescriptorHeap,
+    _rtvs: ID3D12DescriptorHeap,
+    _dsvs: ID3D12DescriptorHeap,
+    rtv_start: D3D12_CPU_DESCRIPTOR_HANDLE,
+    dsv_start: D3D12_CPU_DESCRIPTOR_HANDLE,
 }
 
 thread_local! {
@@ -8492,14 +8494,17 @@ impl Host {
             })
             .as_ref()?;
         WATCH.call_once(|| {
+            let track_held = cfg!(feature = "diagnostics") || crate::cardzones::times();
             for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
                 let name = format!("larp-card-clock-{}", crate::queues::name(queue));
                 if let Err(e) = std::thread::Builder::new().name(name).spawn(move || card_clock_watch(clock, queue)) {
                     tracing::warn!(error = %e, "card's clock: no thread; its idle times stay 0");
                 }
-                let name = format!("larp-card-clock-{}-held", crate::queues::name(queue));
-                if let Err(e) = std::thread::Builder::new().name(name).spawn(move || card_clock_held(clock, queue)) {
-                    tracing::warn!(error = %e, "card's clock: no thread; its held times stay 0");
+                if track_held {
+                    let name = format!("larp-card-clock-{}-held", crate::queues::name(queue));
+                    if let Err(e) = std::thread::Builder::new().name(name).spawn(move || card_clock_held(clock, queue)) {
+                        tracing::warn!(error = %e, "card's clock: no thread; its held times stay 0");
+                    }
                 }
             }
         });
@@ -9479,7 +9484,20 @@ impl Host {
     /// goes behind them, and that queue's idle stretch, if one was under
     /// way, ends here, with the card's if the other queue was idle too
     /// ([`CARD_CLOCK_US`]).
+    /// Whether `CardClock` busy-time tracking is needed right now: in
+    /// diagnostics builds, with `LARP_CARD_TIMES` enabled, or while the
+    /// overlay is shown. Skipping it in normal release gameplay eliminates
+    /// ~100-300 redundant GPU `q.Signal` calls + `graphics_queue_lock` +
+    /// kernel fence waits per frame.
+    #[inline]
+    fn card_clock_wanted() -> bool {
+        cfg!(feature = "diagnostics") || crate::cardzones::times() || crate::overlay::shown()
+    }
+
     fn card_sent(&self, queue: usize) {
+        if !Self::card_clock_wanted() {
+            return;
+        }
         let Some(clock) = self.card_clock() else {
             return;
         };
@@ -10464,6 +10482,11 @@ impl Host {
         }
         // Outside the lock: no slot of these plans is written over before
         // their tickets are landed (`inflight_tickets_landed`, after this).
+        // Batch-open contiguous guarded blocks per shadow before merging so we
+        // issue one VirtualProtect per contiguous run instead of one per 64 KiB piece.
+        for chunk in pieces.chunk_by(|a, b| Arc::ptr_eq(&a.0, &b.0)) {
+            chunk[0].0.opening(chunk.iter().map(|(_, lo, hi, ..)| (*lo, hi - lo)));
+        }
         let mut title = Vec::new();
         let (mut written, mut bytes) = (0, 0u64);
         for (shadow, lo, hi, at, after) in &pieces {
@@ -10785,7 +10808,11 @@ impl Host {
         crate::cardzones::behind(queue, crate::cardzones::WAIT_OTHER);
         // For the card's clock: the queue stands at this wait once what
         // was sent to it so far has run, until the other reaches `value`.
-        if let Some(clock) = self.card_clock() {
+        // Only tracked when card-times or diagnostics are active (the held
+        // counters are never shown in normal release runs).
+        if (cfg!(feature = "diagnostics") || crate::cardzones::times())
+            && let Some(clock) = self.card_clock()
+        {
             let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
             let before = state.sent[queue];
             state.waits[queue].push_back((before, value));
@@ -12366,13 +12393,20 @@ impl Host {
                     }
                     .unwrap_or_else(|e| fail(format_args!("no heap for a thread's target views ({e})")))
                 };
+                let rtvs = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, TARGET_SLOTS);
+                let dsvs = heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1);
+                // SAFETY: plain queries of live heaps; cached once per thread.
+                let (rtv_start, dsv_start) = unsafe {
+                    (rtvs.GetCPUDescriptorHandleForHeapStart(), dsvs.GetCPUDescriptorHandleForHeapStart())
+                };
                 TargetViews {
-                    rtvs: heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, TARGET_SLOTS),
-                    dsvs: heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1),
+                    _rtvs: rtvs,
+                    _dsvs: dsvs,
+                    rtv_start,
+                    dsv_start,
                 }
             });
-            // SAFETY: plain queries of live heaps.
-            unsafe { (views.rtvs.GetCPUDescriptorHandleForHeapStart(), views.dsvs.GetCPUDescriptorHandleForHeapStart()) }
+            (views.rtv_start, views.dsv_start)
         })
     }
 
@@ -13728,7 +13762,6 @@ impl HostList {
     /// atomics, at least two in a row for every clamp; in mapped memory on
     /// a card of its own each of them crosses the bus.
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
-        self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
         let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
@@ -13738,10 +13771,7 @@ impl HostList {
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
     fn zero_card_budget(&self, card: &ID3D12Resource) {
-        let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
-            return;
-        };
-        // SAFETY: a live buffer.
+        // SAFETY: a live buffer (`list7` inherits `ID3D12GraphicsCommandList2`).
         let at = unsafe { card.GetGPUVirtualAddress() };
         let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
             Dest: at + offset,
@@ -13755,7 +13785,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
-            list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+            self.list7.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -14274,6 +14304,7 @@ const WIDE_FROM: usize = 4;
 /// over threads, their wall time (us), their jobs (a copy each), the jobs'
 /// summed time, the longest job of each flush summed, and the time the
 /// submitting thread spent in jobs itself.
+#[cfg(feature = "diagnostics")]
 static WIDE_REFRESH: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// A submission's refreshes not done yet, merged per buffer copy into the
@@ -14463,39 +14494,45 @@ impl Batch {
             // writes that copy and reads title memory, nothing of another's.
             // The time counted is the time it took, not the threads' sum.
             let started = std::time::Instant::now();
-            // Diagnostics ([`WIDE_REFRESH`]): each job's time, the longest,
-            // and the submitting thread's own share. The jobs' own
-            // nanoseconds are discarded (`update` returns them; a wide
-            // flush counts only its wall time, added once below through
-            // [`count_wide_wall`]), so overlapping flushes cannot rewrite
-            // each other's increments in `PREPARING[0]`.
-            let me = std::thread::current().id();
-            let times = std::sync::Arc::new([const { std::sync::atomic::AtomicU64::new(0) }; 3]);
-            let n = self.refreshes.len() as u64;
-            let jobs: Vec<Box<dyn FnOnce() + Send>> = self
-                .refreshes
-                .drain(..)
-                .map(|gathered| {
-                    let times = times.clone();
-                    Box::new(move || {
-                        let at = std::time::Instant::now();
-                        let _ = Self::update(gathered);
-                        let us = at.elapsed().as_micros() as u64;
-                        times[0].fetch_add(us, Ordering::Relaxed);
-                        times[1].fetch_max(us, Ordering::Relaxed);
-                        if std::thread::current().id() == me {
-                            times[2].fetch_add(us, Ordering::Relaxed);
-                        }
-                    }) as Box<dyn FnOnce() + Send>
-                })
-                .collect();
-            crate::shadow::wide_run(jobs);
-            let wall = started.elapsed().as_micros() as u64;
-            for (i, v) in [1, wall, n, times[0].load(Ordering::Relaxed), times[1].load(Ordering::Relaxed), times[2].load(Ordering::Relaxed)]
-                .into_iter()
-                .enumerate()
+            #[cfg(feature = "diagnostics")]
             {
-                WIDE_REFRESH[i].fetch_add(v, Ordering::Relaxed);
+                let me = std::thread::current().id();
+                let times = std::sync::Arc::new([const { std::sync::atomic::AtomicU64::new(0) }; 3]);
+                let n = self.refreshes.len() as u64;
+                let jobs: Vec<Box<dyn FnOnce() + Send>> = self
+                    .refreshes
+                    .drain(..)
+                    .map(|gathered| {
+                        let times = times.clone();
+                        Box::new(move || {
+                            let at = std::time::Instant::now();
+                            let _ = Self::update(gathered);
+                            let us = at.elapsed().as_micros() as u64;
+                            times[0].fetch_add(us, Ordering::Relaxed);
+                            times[1].fetch_max(us, Ordering::Relaxed);
+                            if std::thread::current().id() == me {
+                                times[2].fetch_add(us, Ordering::Relaxed);
+                            }
+                        }) as Box<dyn FnOnce() + Send>
+                    })
+                    .collect();
+                crate::shadow::wide_run(jobs);
+                let wall = started.elapsed().as_micros() as u64;
+                for (i, v) in [1, wall, n, times[0].load(Ordering::Relaxed), times[1].load(Ordering::Relaxed), times[2].load(Ordering::Relaxed)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    WIDE_REFRESH[i].fetch_add(v, Ordering::Relaxed);
+                }
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                let jobs: Vec<Box<dyn FnOnce() + Send>> = self
+                    .refreshes
+                    .drain(..)
+                    .map(|gathered| Box::new(move || { let _ = Self::update(gathered); }) as Box<dyn FnOnce() + Send>)
+                    .collect();
+                crate::shadow::wide_run(jobs);
             }
             count_wide_wall(&PREPARING[0], started.elapsed().as_nanos() as u64);
         } else {
@@ -14533,7 +14570,8 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
         crate::pieces::ours(dst as usize, len, crate::pieces::Ours::TitleCopy);
     }
     // A source in a buffer the GPU owns (`crate::wcheap`): its bytes there
-    // are not the GPU's; counted by reader.
+    // are not the GPU's; counted by reader (diagnostics only).
+    #[cfg(feature = "diagnostics")]
     if crate::regions::touches_taken(src as usize, len) {
         crate::regions::stale_read(src as usize, len, std::panic::Location::caller());
     }
@@ -14959,7 +14997,8 @@ mod card_wait_tests {
 /// readable.
 #[track_caller]
 pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
-    // In a buffer the GPU owns (`crate::wcheap`): counted by reader.
+    // In a buffer the GPU owns (`crate::wcheap`): counted by reader (diagnostics only).
+    #[cfg(feature = "diagnostics")]
     if crate::regions::touches_taken(src as usize, dst.len()) {
         crate::regions::stale_read(src as usize, dst.len(), std::panic::Location::caller());
     }

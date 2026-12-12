@@ -964,6 +964,7 @@ pub(crate) enum Wait {
     /// and buffer copies of memory the GPU owns).
     CopyBefore,
     /// Between the two copies through a list buffer of `copy_owned`.
+    #[allow(dead_code)]
     CopyBetween,
     /// After a copy on the card.
     CopyAfter,

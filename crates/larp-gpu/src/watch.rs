@@ -274,6 +274,9 @@ pub(crate) fn ask_ahead_done() {
 pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     let _zone = larp_tracy::zone!("write watch: one asking");
     ask_once_end();
+    if ranges.is_empty() {
+        return;
+    }
     ask_ahead(ranges);
     let mut j = journal_write();
     let j = &mut *j;
@@ -1557,28 +1560,54 @@ fn meet(a: usize, b: usize, c: usize, d: usize) -> bool {
     a < d && c < b
 }
 
+/// Number of in-flight `title_memory_remapping` calls (0 >99.9% of the time).
+/// Paired with `FAST_READERS` via SeqCst Dekker ordering so parallel worker
+/// reads in `safecopy::read` avoid contending on global `SPANS` mutex when no
+/// remap is active.
+static ACTIVE_REMAPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Number of active lock-free readers holding `Span::Fast`.
+static FAST_READERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 impl Spans {
     fn read(&mut self, at: usize, end: usize) -> Span {
         self.next += 1;
         self.reads.push((self.next, at, end));
-        Span(self.next, false)
+        Span::Tracked(self.next, false)
     }
 }
 
-/// A read's or a change's place in [`SPANS`] (its number, and whether a
-/// change), given up when dropped.
-struct Span(u64, bool);
+/// A read's or a change's place in [`SPANS`] (or lock-free `Fast` when no
+/// remap was active), given up when dropped.
+enum Span {
+    Fast,
+    Tracked(u64, bool),
+}
 
 impl Drop for Span {
     fn drop(&mut self) {
-        let mut s = spans();
-        if self.1 {
-            s.changes.retain(|c| c.0 != self.0);
-        } else if let Some(i) = s.reads.iter().position(|r| r.0 == self.0) {
-            s.reads.swap_remove(i);
-        }
-        if s.waiting > 0 {
-            SPANS_LEFT.notify_all();
+        match *self {
+            Span::Fast => {
+                if FAST_READERS.fetch_sub(1, Ordering::SeqCst) == 1
+                    && ACTIVE_REMAPS.load(Ordering::SeqCst) != 0
+                {
+                    let s = spans();
+                    if s.waiting > 0 {
+                        SPANS_LEFT.notify_all();
+                    }
+                }
+            }
+            Span::Tracked(id, is_change) => {
+                let mut s = spans();
+                if is_change {
+                    s.changes.retain(|c| c.0 != id);
+                    ACTIVE_REMAPS.fetch_sub(1, Ordering::SeqCst);
+                } else if let Some(i) = s.reads.iter().position(|r| r.0 == id) {
+                    s.reads.swap_remove(i);
+                }
+                if s.waiting > 0 {
+                    SPANS_LEFT.notify_all();
+                }
+            }
         }
     }
 }
@@ -1749,12 +1778,14 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
     CHANGING.set(CHANGING.get() + 1);
     let started = std::time::Instant::now();
     let held = {
+        ACTIVE_REMAPS.fetch_add(1, Ordering::SeqCst);
         let end = at.saturating_add(len);
         let mut s = spans();
         s.next += 1;
         let id = s.next;
         s.changes.push((id, at, end, false));
-        while s.reads.iter().any(|r| meet(r.1, r.2, at, end))
+        while FAST_READERS.load(Ordering::SeqCst) > 0
+            || s.reads.iter().any(|r| meet(r.1, r.2, at, end))
             || s.changes.iter().any(|c| c.3 && meet(c.1, c.2, at, end))
         {
             s = spans_wait(s, crate::stall::Doing::ChangeWait, at);
@@ -1762,7 +1793,7 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
         if let Some(c) = s.changes.iter_mut().find(|c| c.0 == id) {
             c.3 = true;
         }
-        Span(id, true)
+        Span::Tracked(id, true)
     };
     REMAPS[0].fetch_add(1, Relaxed);
     REMAPS[1].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
@@ -1779,7 +1810,27 @@ pub struct Reading(#[allow(dead_code)] Span);
 /// returns is dropped, the runtime changes no mapping of those bytes, so
 /// memory found mapped stays mapped. Not to be taken twice by one thread,
 /// nor held across anything that maps title memory.
+#[inline]
+fn try_fast_reading() -> Option<Reading> {
+    if ACTIVE_REMAPS.load(Ordering::Acquire) == 0 {
+        FAST_READERS.fetch_add(1, Ordering::SeqCst);
+        if ACTIVE_REMAPS.load(Ordering::SeqCst) == 0 {
+            return Some(Reading(Span::Fast));
+        }
+        if FAST_READERS.fetch_sub(1, Ordering::SeqCst) == 1 {
+            let s = spans();
+            if s.waiting > 0 {
+                SPANS_LEFT.notify_all();
+            }
+        }
+    }
+    None
+}
+
 pub fn title_memory_reading(at: usize, len: usize) -> Reading {
+    if let Some(fast) = try_fast_reading() {
+        return fast;
+    }
     let end = at.saturating_add(len);
     let mut s = spans();
     while s.changes.iter().any(|c| meet(c.1, c.2, at, end)) {
@@ -1792,6 +1843,9 @@ pub fn title_memory_reading(at: usize, len: usize) -> Reading {
 /// runtime changes a mapping of those bytes (or waits to), for a caller
 /// that has another way to read and would rather not wait.
 pub fn title_memory_reading_now(at: usize, len: usize) -> Option<Reading> {
+    if let Some(fast) = try_fast_reading() {
+        return Some(fast);
+    }
     let end = at.saturating_add(len);
     let mut s = spans();
     if s.changes.iter().any(|c| meet(c.1, c.2, at, end)) {
@@ -2817,5 +2871,50 @@ mod tests {
             "watch writes_into vs allocating writes (32 entries/range x {QUERIES}): old={old_writes_ms:.2} ms -> new={new_writes_ms:.2} ms ({:.2}x)",
             old_writes_ms / new_writes_ms
         );
+    }
+
+    #[test]
+    fn fast_readers_and_remapping_never_overlap_or_deadlock() {
+        use std::sync::{Arc, Barrier};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        const BASE: usize = 0x7000_0000;
+        const LEN: usize = 0x10000;
+        let stop = Arc::new(AtomicBool::new(false));
+        let in_remap = Arc::new(AtomicBool::new(false));
+        let overlaps = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(Barrier::new(5));
+
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let (stop, in_remap, overlaps, start) =
+                (Arc::clone(&stop), Arc::clone(&in_remap), Arc::clone(&overlaps), Arc::clone(&start));
+            readers.push(std::thread::spawn(move || {
+                start.wait();
+                while !stop.load(Ordering::Relaxed) {
+                    if let Some(_r) = title_memory_reading_now(BASE, LEN) {
+                        if in_remap.load(Ordering::Acquire) {
+                            overlaps.fetch_add(1, Ordering::Relaxed);
+                        }
+                        std::hint::spin_loop();
+                    }
+                }
+            }));
+        }
+
+        start.wait();
+        for _ in 0..500 {
+            let _remapping = title_memory_remapping(BASE, LEN);
+            in_remap.store(true, Ordering::Release);
+            std::hint::spin_loop();
+            in_remap.store(false, Ordering::Release);
+        }
+        stop.store(true, Ordering::Relaxed);
+        for r in readers {
+            r.join().unwrap();
+        }
+        assert_eq!(overlaps.load(Ordering::Relaxed), 0);
+        assert_eq!(FAST_READERS.load(Ordering::SeqCst), 0);
+        assert_eq!(ACTIVE_REMAPS.load(Ordering::SeqCst), 0);
     }
 }

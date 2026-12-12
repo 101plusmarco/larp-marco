@@ -956,28 +956,63 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
+/// Hands `late` to a bounded pool of background texture-detiling workers
+/// (2-4 threads depending on CPU cores), started at the first one, so
+/// streaming bursts drain concurrently instead of stalling the render thread
+/// in [`take`]. Without workers the drain reads it synchronously.
 fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
-            }
-        };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
+    struct Pool {
+        queue: Mutex<std::collections::VecDeque<Arc<Late>>>,
+        wake: std::sync::Condvar,
+    }
+    static POOL: OnceLock<Option<Arc<Pool>>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let workers = std::thread::available_parallelism()
+            .map_or(2, |n| (n.get() / 4).clamp(2, 4));
+        let shared = Arc::new(Pool {
+            queue: Mutex::new(std::collections::VecDeque::new()),
+            wake: std::sync::Condvar::new(),
+        });
+        let mut spawned = 0usize;
+        for i in 0..workers {
+            let shared = Arc::clone(&shared);
+            let name = format!("larp-textures-{i}");
+            let res = std::thread::Builder::new().name(name).spawn(move || {
+                crate::host::frame_thread();
+                #[cfg(windows)]
+                unsafe {
+                    use windows::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                loop {
+                    let next = {
+                        let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        while q.is_empty() {
+                            q = shared.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                        q.pop_front()
+                    };
+                    if let Some(late) = next {
+                        read_late(&late, false);
+                    }
+                }
+            });
+            if res.is_ok() {
+                spawned += 1;
             }
         }
+        if spawned == 0 {
+            tracing::warn!("texture events: no texture thread, the drains read the textures' bytes");
+            None
+        } else {
+            Some(shared)
+        }
     });
-    if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+    if let Some(pool) = pool {
+        pool.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(late.clone());
+        pool.wake.notify_one();
     }
 }
 

@@ -1352,12 +1352,16 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         if let Some(holds) = &s.holds {
             keep_holds(list, holds);
         }
-        if let Some(r) = &s.ranges {
+        if let Some(r) = &s.ranges
+            && list.first(Arc::as_ptr(r) as usize)
+        {
             list.hold(Box::new(r.clone()));
         }
         let array = match &s.range {
             Some(r) => {
-                list.hold(Box::new(r.clone()));
+                if list.first(Arc::as_ptr(r) as usize) {
+                    list.hold(Box::new(r.clone()));
+                }
                 pool + r.at
             }
             None => pool,

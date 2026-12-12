@@ -1334,6 +1334,14 @@ impl HostHeap {
     pub(crate) fn buffer_slot_freed(&self, index: u32) {
         use std::sync::atomic::Ordering::Relaxed;
         FREED_SLOTS[0].fetch_add(1, Relaxed);
+        // Lock-free fast path: skip locking `self.buffers` for non-buffer slots.
+        let word = (index as usize) >> 6;
+        let bit = 1u64 << (index & 63);
+        if crate::perf_flags::opt_view_mirror()
+            && self.is_buffer.get(word).is_some_and(|w| w.load(Relaxed) & bit == 0)
+        {
+            return;
+        }
         if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
             self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
@@ -3470,8 +3478,14 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     stores(view, unordered)
 }
 
-/// Whether the host supports typed unordered access views in `format`.
+/// Whether the host supports typed unordered access views in `format`
+/// (reuses the lock-free `buffer_format_support` cache for formats `< 256`).
 fn typed_store(format: u32) -> bool {
+    if (format as usize) < 256 {
+        return buffer_format_support(DXGI_FORMAT(format as i32)).0
+            & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0
+            != 0;
+    }
     static KNOWN: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
     let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&(_, ok)) = known.iter().find(|(f, _)| *f == format) {
