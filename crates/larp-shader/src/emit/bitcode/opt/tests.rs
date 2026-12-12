@@ -2991,3 +2991,108 @@ fn p3c3a_rsqrt_fmax_samplecmp_finiteness_and_post_fold_legacy_mul() {
     assert_eq!(cmp2, 2);
     let _ = f_unk2;
 }
+
+#[test]
+fn licm_hoists_invariant_host_table_handle_chain_and_keeps_variant_and_lanes_in_loop() {
+    let mut m = Module::default();
+    let void = m.void();
+    let i1t = m.int(1);
+    let i8t = m.int(8);
+    let i32t = m.int(32);
+    let ptr_i8 = m.ptr(i8t);
+    let handle_ty = m.named_struct("dx.types.Handle", vec![ptr_i8]);
+    let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+    let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+    let ret4_ty = m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+
+    let main_ty = m.func_ty(void, vec![]);
+    m.ptr(main_ty);
+    m.function("main", main_ty, None, true);
+
+    let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+    m.ptr(tid_ty);
+    let tid_fn = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+    let binding_ty = m.func_ty(handle_ty, vec![i32t, bind_ty, i32t, i1t]);
+    m.ptr(binding_ty);
+    let binding_fn = m.function("dx.op.createHandleFromBinding", binding_ty, Some(Attr::ReadNone), false);
+    let heap_ty = m.func_ty(handle_ty, vec![i32t, i32t, i1t, i1t]);
+    m.ptr(heap_ty);
+    let heap_fn = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+    let annotate_ty = m.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]);
+    m.ptr(annotate_ty);
+    let annotate_fn = m.function("dx.op.annotateHandle", annotate_ty, Some(Attr::ReadNone), false);
+    let raw_load_ty = m.func_ty(ret4_ty, vec![i32t, handle_ty, i32t, i32t, i8t, i32t]);
+    m.ptr(raw_load_ty);
+    let raw_load_fn = m.function("dx.op.rawBufferLoad.i32", raw_load_ty, Some(Attr::ReadOnly), false);
+    let wave_ty = m.func_ty(i32t, vec![i32t, i32t]);
+    m.ptr(wave_ty);
+    let wave_fn = m.function("dx.op.waveReadLaneFirst.i32", wave_ty, Some(Attr::NoUnwind), false);
+    let sink_ty = m.func_ty(void, vec![i32t, handle_ty, i32t]);
+    m.ptr(sink_ty);
+    let sink_fn = m.function("dx.op.rawBufferStore.i32", sink_ty, Some(Attr::NoUnwind), false);
+
+    // Preheader -> Header -> Exit (with Header -> Header back-edge).
+    let preheader = m.new_block();
+    let header = m.new_block();
+    let exit = m.new_block();
+
+    let k0 = m.i32(0);
+    let k1 = m.i32(1);
+    let k4 = m.i32(4);
+    let k16 = m.i32(16);
+    let mask1 = m.i8(1);
+    let no = m.bool(false);
+
+    // Preheader defines loop-invariant inputs.
+    let tid = m.call(preheader, tid_fn, vec![k0, k0]);
+    m.terminate(preheader, Term::Br(header));
+
+    // Loop induction phi in header.
+    let phi = m.phi(header, i32t);
+
+    // Loop-invariant SLOT_TABLES descriptor-handle chain emitted inside the loop:
+    let slot_t = m.i32(u32::from(SLOT_TABLES));
+    let space = m.i32(ROOT_CBV_SPACE);
+    let srv_cls = m.i8(0);
+    let bind_c = m.aggregate(bind_ty, &[slot_t, slot_t, space, srv_cls]);
+    let props_c = m.aggregate(props_ty, &[k0, k0]);
+    let op_bind = m.i32(217);
+    let op_ann = m.i32(216);
+    let op_load = m.i32(139);
+    let op_heap = m.i32(218);
+    let op_wave = m.i32(118);
+    let op_store = m.i32(140);
+    let tbl_raw = m.call(header, binding_fn, vec![op_bind, bind_c, slot_t, no]);
+    let tbl_h = m.call(header, annotate_fn, vec![op_ann, tbl_raw, props_c]);
+    let tbl_off = m.bin(header, Bin::Shl, tid, k4);
+    let tbl_ret = m.call(header, raw_load_fn, vec![op_load, tbl_h, tbl_off, k0, mask1, k4]);
+    let slot_idx = m.extract(header, tbl_ret, 0);
+    let res_raw = m.call(header, heap_fn, vec![op_heap, slot_idx, no, no]);
+    let res_h = m.call(header, annotate_fn, vec![op_ann, res_raw, props_c]);
+
+    // Wave op (Effect::Lanes) MUST stay inside the loop even though its operand is invariant!
+    let lane_val = m.call(header, wave_fn, vec![op_wave, tid]);
+    // Loop-variant add & store MUST stay inside the loop!
+    let next = m.bin(header, Bin::Add, phi, k1);
+    let sum = m.bin(header, Bin::Add, next, lane_val);
+    m.call(header, sink_fn, vec![op_store, res_h, sum]);
+    let cond = m.cmp(header, pred::IULT, next, k16);
+    m.terminate(header, Term::CondBr(cond, header, exit));
+    m.set_phi(phi, vec![(k0, preheader), (next, header)]);
+    m.terminate(exit, Term::Ret);
+
+    m.optimise(ALL);
+
+    let in_preheader = |v: V| matches!(v, V::Inst(id) if m.blocks[preheader].body.contains(&id));
+    let in_header = |v: V| matches!(v, V::Inst(id) if m.blocks[header].body.contains(&id));
+
+    // Entire loop-invariant SLOT_TABLES load + heap handle creation chain must hoist to preheader.
+    assert!(in_preheader(tbl_ret), "SLOT_TABLES rawBufferLoad must hoist to preheader");
+    assert!(in_preheader(res_raw), "createHandleFromHeap must hoist to preheader");
+    assert!(in_preheader(res_h), "annotateHandle must hoist to preheader");
+
+    // Wave op (Effect::Lanes) and loop-variant induction math must remain in header.
+    assert!(in_header(lane_val), "wave op (Effect::Lanes) must stay in loop header");
+    assert!(in_header(next), "loop-variant increment must stay in loop header");
+    m.write();
+}

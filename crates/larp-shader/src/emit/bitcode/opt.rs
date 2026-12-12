@@ -342,6 +342,8 @@ struct Tree {
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
     preds: Vec<Vec<usize>>,
+    /// Immediate dominator per block (`usize::MAX` if unreachable; `idom[0] == 0`).
+    idom: Vec<usize>,
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -483,6 +485,9 @@ impl Module {
                     changed |= self.factor_select_i1();
                 }
                 changed |= self.merge(passes, effects);
+                if passes & REUSE != 0 {
+                    changed |= self.hoist_loop_invariants(passes, effects);
+                }
                 if passes & LOADS != 0 {
                     changed |= self.coalesce_raw_loads(effects);
                 }
@@ -623,7 +628,185 @@ impl Module {
             order,
             children,
             preds,
+            idom,
         }
+    }
+
+    /// Conservative Loop-Invariant Code Motion (LICM): hoists loop-invariant
+    /// `Effect::Pure` ops (descriptor handles, CBV loads, `getDimensions`, pure
+    /// ALU) and bounded host-table `fixed_read` ops (`SLOT_TABLES`,
+    /// `SLOT_SHIFTS`, `SLOT_MEMORY`, `SLOT_STRIDES`—plus header buffer SRVs in
+    /// store-free shaders) out of single-entry natural loops into their
+    /// unconditional preheader (`Term::Br(header)`), innermost loops first.
+    fn hoist_loop_invariants(&mut self, passes: u32, effects: &[Effect]) -> bool {
+        let n_blocks = self.blocks.len();
+        if n_blocks <= 2 {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        if tree.order.len() <= 2 {
+            return false;
+        }
+        let dominates = |a: usize, mut b: usize| -> bool {
+            while b != a {
+                let p = tree.idom[b];
+                if p == b || p == usize::MAX {
+                    return false;
+                }
+                b = p;
+            }
+            true
+        };
+        let mut rpo_pos = vec![usize::MAX; n_blocks];
+        for (pos, &b) in tree.order.iter().enumerate() {
+            rpo_pos[b] = pos;
+        }
+        // Discover natural loops via back-edges `latch -> header` where
+        // `header` dominates `latch`.
+        let mut latches_by_header: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+        for &u in &tree.order {
+            for &h in successors(self.blocks[u].term).iter() {
+                if dominates(h, u) {
+                    latches_by_header.entry(h).or_default().push(u);
+                }
+            }
+        }
+        if latches_by_header.is_empty() {
+            return false;
+        }
+        // Innermost loops first (descending RPO of header) so instructions
+        // hoisted out of an inner loop into a preheader inside an outer loop
+        // cascade out of the outer loop in the same pass.
+        let mut loops: Vec<(usize, Vec<usize>)> = latches_by_header.into_iter().collect();
+        loops.sort_unstable_by_key(|&(h, _)| std::cmp::Reverse(rpo_pos[h]));
+
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        for &b in &tree.order {
+            for &p in &self.blocks[b].phis {
+                def_block[p as usize] = b;
+            }
+            for &i in &self.blocks[b].body {
+                def_block[i as usize] = b;
+            }
+        }
+        let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
+        let mut any_changed = false;
+
+        for (header, latches) in loops {
+            // Collect all blocks in this natural loop by reverse-BFS from
+            // `latches` stopping at `header`.
+            let mut in_loop = vec![false; n_blocks];
+            in_loop[header] = true;
+            let mut work = Vec::new();
+            for &latch in &latches {
+                if !in_loop[latch] {
+                    in_loop[latch] = true;
+                    work.push(latch);
+                }
+            }
+            while let Some(b) = work.pop() {
+                for &p in &tree.preds[b] {
+                    if !in_loop[p] {
+                        in_loop[p] = true;
+                        work.push(p);
+                    }
+                }
+            }
+            // Require a single unique outside predecessor `preheader` that
+            // branches unconditionally to `header`, guaranteeing:
+            //   1. `preheader` dominates `header` and every block in `in_loop`.
+            //   2. Every SSA def outside `in_loop` used in `in_loop` dominates `preheader`.
+            //   3. Hoisted instructions only run when the loop is entered.
+            let mut preheader: Option<usize> = None;
+            let mut unique = true;
+            for &p in &tree.preds[header] {
+                if in_loop[p] {
+                    continue;
+                }
+                match preheader {
+                    None => preheader = Some(p),
+                    Some(prev) if prev == p => {}
+                    Some(_) => {
+                        unique = false;
+                        break;
+                    }
+                }
+            }
+            let Some(preheader) = preheader.filter(|_| unique) else {
+                continue;
+            };
+            if preheader == header
+                || in_loop[preheader]
+                || !matches!(self.blocks[preheader].term, Some(Term::Br(t)) if t == header)
+            {
+                continue;
+            }
+            // Blocks of this loop in RPO order so defs precede uses within the loop.
+            let loop_blocks: Vec<usize> = tree.order.iter().copied().filter(|&b| in_loop[b]).collect();
+
+            loop {
+                let mut loop_changed = false;
+                for &b in &loop_blocks {
+                    let body = std::mem::take(&mut self.blocks[b].body);
+                    let mut kept = Vec::with_capacity(body.len());
+                    for i in body {
+                        let op = &self.insts[i as usize].op;
+                        let hoistable = match op {
+                            Op::Phi(_)
+                            | Op::Load(_)
+                            | Op::Store(..)
+                            | Op::AtomicRmw(..)
+                            | Op::CmpXchg(..) => false,
+                            Op::Call(f, _) => {
+                                let name = self.funcs[*f as usize].name.as_str();
+                                if name.contains("deriv") || name.contains("Deriv") {
+                                    false
+                                } else {
+                                    match effects[*f as usize] {
+                                        Effect::Pure => true,
+                                        Effect::Reads => fixed.as_ref().is_some_and(|(every, ff)| {
+                                            // Host metadata tables (`SLOT_TABLES`, `SLOT_SHIFTS`,
+                                            // `SLOT_MEMORY`, `SLOT_STRIDES`) are always bound and
+                                            // immutable; general buffer SRVs in store-free shaders
+                                            // are hoisted only when they run unconditionally in `header`.
+                                            self.fixed_read(i, false, ff)
+                                                || (b == header && *every && self.fixed_read(i, true, ff))
+                                        }),
+                                        _ => false,
+                                    }
+                                }
+                            }
+                            _ => self.class(effects, i) == Effect::Pure,
+                        };
+                        let invariant = hoistable && {
+                            let mut ok = true;
+                            for_each_operand(op, |v| {
+                                if let V::Inst(src) = v {
+                                    let db = def_block[src as usize];
+                                    if db == usize::MAX || in_loop[db] {
+                                        ok = false;
+                                    }
+                                }
+                            });
+                            ok
+                        };
+                        if invariant {
+                            self.blocks[preheader].body.push(i);
+                            def_block[i as usize] = preheader;
+                            loop_changed = true;
+                            any_changed = true;
+                        } else {
+                            kept.push(i);
+                        }
+                    }
+                    self.blocks[b].body = kept;
+                }
+                if !loop_changed {
+                    break;
+                }
+            }
+        }
+        any_changed
     }
 
     /// Notes that `v` (an i1) is `holds` in the block being walked, and what

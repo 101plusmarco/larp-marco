@@ -1415,6 +1415,15 @@ impl Module {
         self.max_abs_f32(v, depth, &mut visiting).is_some()
     }
 
+    /// Whether `v` (an `f32` value) is provably finite and within IEEE-754
+    /// binary16 finite range (`|v| <= 65504.0`), so hardware `legacyF32ToF16`
+    /// matches software RTZ `f16_bits(v, true)` bit-for-bit on all backends.
+    pub fn is_provably_f16_range_f32(&self, v: V, depth: u32) -> bool {
+        let mut visiting = Vec::new();
+        self.max_abs_f32(v, depth, &mut visiting)
+            .is_some_and(|bound| bound <= 65504.0)
+    }
+
     /// Whether `v` (an `f32` value) is provably non-negative with positive sign bit
     /// (never `-0.0` or negative).
     pub fn is_provably_nonneg_f32(&self, v: V, depth: u32) -> bool {
