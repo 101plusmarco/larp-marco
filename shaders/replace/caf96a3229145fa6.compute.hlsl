@@ -94,7 +94,7 @@ RaytracingAccelerationStructure scene : register(t248, space1);
 
 // Group-shared memory: words 1024 to 1026 are the translation's exchange between the console wave's
 // two halves; the walk's stack, which used the words below them, is gone.
-groupshared uint _61[1027];
+groupshared uint _61[3];
 
 uint2 spvTextureSize(Texture2D<float4> Tex, uint Level, out uint Param)
 {
@@ -322,10 +322,10 @@ bool candidate_decision(uint contribution, uint geometry, uint primitive, float 
 void comp_main()
 {
     uint4 _74 = asuint(_52_m0[2u]);
-    _61[1026u] = 0u;
+    _61[2u] = 0u;
     GroupMemoryBarrierWithGroupSync();
     uint _88;
-    InterlockedAdd(_61[1026u], (WaveGetLaneIndex() == 0u) ? 32u : 0u, _88);
+    InterlockedAdd(_61[2u], (WaveGetLaneIndex() == 0u) ? 32u : 0u, _88);
     uint _89 = WaveReadLaneFirst(_88);
     uint4 _97 = asuint(_52_m0[1u]);
     uint _98 = _97.y;
@@ -339,7 +339,7 @@ void comp_main()
     uint _139 = _89 + WaveGetLaneIndex();
     uint _140 = _139 & 63u;
     uint _142 = _136.y;
-    uint _145 = 1024u + ((_139 >> 6u) << 1u);
+    uint _145 = ((_139 >> 6u) << 1u);
     uint _347;
     uint _348;
     uint _349;

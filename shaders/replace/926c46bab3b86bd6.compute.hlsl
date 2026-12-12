@@ -315,8 +315,9 @@ uint meet_begin() { uint m = meet_set; meet_set ^= 1u; return m; }
 
 bool meet_any(bool b)
 {
-    uint m = meet_begin();
     bool w = WaveActiveAnyTrue(b);
+    if (wave_n == 1u) return w;
+    uint m = meet_begin();
     if (WaveIsFirstLane()) g_meet[m][wave_id][0] = w ? 1u : 0u;
     GroupMemoryBarrierWithGroupSync();
     uint r = 0u;
@@ -327,9 +328,10 @@ bool meet_any(bool b)
 // The least of `lo` and the greatest of `hi` over the lanes with `act`.
 uint2 meet_minmax(bool act, uint lo, uint hi)
 {
-    uint m = meet_begin();
     uint wl = WaveActiveMin(act ? lo : 0xffffffffu);
     uint wh = WaveActiveMax(act ? hi : 0u);
+    if (wave_n == 1u) return uint2(wl, wh);
+    uint m = meet_begin();
     if (WaveIsFirstLane()) { g_meet[m][wave_id][0] = wl; g_meet[m][wave_id][1] = wh; }
     GroupMemoryBarrierWithGroupSync();
     uint2 r = uint2(0xffffffffu, 0u);
@@ -342,10 +344,17 @@ uint2 meet_minmax(bool act, uint lo, uint hi)
 struct Sums { float3 S; float3 T; uint n; };
 Sums meet_sums(bool act, float3 S, float3 T)
 {
-    uint m = meet_begin();
     float sx = WaveActiveSum(act ? S.x : 0.0f), sy = WaveActiveSum(act ? S.y : 0.0f), sz = WaveActiveSum(act ? S.z : 0.0f);
     float tx = WaveActiveSum(act ? T.x : 0.0f), ty = WaveActiveSum(act ? T.y : 0.0f), tz = WaveActiveSum(act ? T.z : 0.0f);
     uint n = WaveActiveCountBits(act);
+    if (wave_n == 1u) {
+        Sums r;
+        r.S = float3(sx, sy, sz);
+        r.T = float3(tx, ty, tz);
+        r.n = n;
+        return r;
+    }
+    uint m = meet_begin();
     if (WaveIsFirstLane()) {
         g_meet[m][wave_id][0] = asuint(sx); g_meet[m][wave_id][1] = asuint(sy); g_meet[m][wave_id][2] = asuint(sz);
         g_meet[m][wave_id][3] = asuint(tx); g_meet[m][wave_id][4] = asuint(ty); g_meet[m][wave_id][5] = asuint(tz);
@@ -2263,20 +2272,24 @@ void run_copy(bool inc, uint lx, uint ly)
 void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
 {
     uint lx = idx & 7u, ly = (idx >> 3u) & 7u;                    // console thread (v0, v1)
-    views_init();
-    if (idx == 0u) { g_lds0 = 0u; g_count = 0u; }                // 0x60-0x68: thread (0, 0)
-    GroupMemoryBarrierWithGroupSync();
-    // Each host wave's own dword of the meetings: its number in the order the waves take one.
-    uint first = 0u;
-    if (WaveIsFirstLane()) InterlockedAdd(g_count, 1u, first);
-    wave_id = WaveReadLaneFirst(first);
     meet_set = 0u;
     wave_n = (64u + WaveGetLaneCount() - 1u) / WaveGetLaneCount();
+    if (wave_n == 1u) {
+        if (idx == 0u) g_lds0 = 0u;
+        wave_id = 0u;
+    } else {
+        if (idx == 0u) { g_lds0 = 0u; g_count = 0u; }            // 0x60-0x68: thread (0, 0)
+        GroupMemoryBarrierWithGroupSync();
+        // Each host wave's own dword of the meetings: its number in the order the waves take one.
+        uint first = 0u;
+        if (WaveIsFirstLane()) InterlockedAdd(g_count, 1u, first);
+        wave_id = WaveReadLaneFirst(first);
+    }
 
-    // 0x2c-0x1e0: the near-plane mask's bits at the pixel and its neighbours pick the copy.
-    Raw b40 = rB_40;
-    Raw a1e0 = rA_1e0;
-    Cbv b1e0 = cB_1e0;
+    // 0x2c-0x1e0: check the near-plane mask before loading the full descriptor set or running setup().
+    Raw b40 = raw(tbl_b(0x40u));
+    Raw a1e0 = raw(tbl_a(0x1e0u));
+    Cbv b1e0 = cbv(tbl_b(0x1e0u));
     uint px = (gid.x << 3u) + lx, py = (gid.y << 3u) + ly;
     P float fy = float(py) + 0.5f;
     P float fx = float(px) + 0.5f;
@@ -2287,7 +2300,7 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
     uint my = uint(int(qy));
     uint mx = uint(int(qx));
     uint wmax = raw_ku(a1e0, 0x384u) - 1u, hmax = raw_ku(a1e0, 0x388u) - 1u;
-    Texture2D<float4> mask = ResourceDescriptorHeap[sA_720];
+    Texture2D<float4> mask = ResourceDescriptorHeap[min(tbl_a(0x720u), NULL_SLOT)];
     uint x0 = min(mx, wmax), y0 = min(my >> 4u, hmax);
     uint x1 = min(mx + 1u, wmax), y1 = min((my + 1u) >> 4u, hmax);
     uint bit0 = 1u << (my & 15u), bit1 = 1u << ((my + 1u) & 15u);
@@ -2297,11 +2310,15 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
     else if ((asuint(mask.Load(int3(x1, y1, 0)).x) & bit1) != 0u) path = 2u;         // 0x158
     else if ((asuint(mask.Load(int3(x0, y1, 0)).x) & bit1) != 0u) path = 1u;         // 0x19c
     else {
-        RWTexture2D<float4> o160 = ResourceDescriptorHeap[sB_160];
+        RWTexture2D<float4> o160 = ResourceDescriptorHeap[min(tbl_b(0x160u), NULL_SLOT)];
         o160[uint2(px, py)] = 0.0f;                               // 0x1d4
     }
+    if (!meet_any(path != 0u)) return;
 
-    K = setup(lx, ly, gid);
+    views_init();
+    if (path != 0u) {
+        K = setup(lx, ly, gid);
+    }
     // The four copies are the same code (the listing's instructions, register names aside), run in this order.
     [loop] for (uint c = 1u; c <= 4u; c++) run_copy(path == c, lx, ly);
 }

@@ -46,7 +46,7 @@ struct SPIRV_Cross_Input
     uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
-groupshared uint _79[640];
+groupshared uint _79[1];
 
 #include "trace_shadow_rays.hlsli"
 
@@ -4436,7 +4436,7 @@ void comp_main()
             bool _17858 = 4294967295u != _17819;
             uint _17859 = 256u + _17819;
             uint _17861 = _17858 ? _17859 : _17485;
-            _79[512u] = _17861;
+            _79[0u] = _17861;
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_108 + 640u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_270, _271)] = asfloat(_17861).xxxx;
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_108 + 544u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_270, _271)] = asfloat(_17858 ? _17859 : _17483).xxxx;
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_108 + 480u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_270, _271)] = asfloat(_240).xxxx;
@@ -4447,8 +4447,8 @@ void comp_main()
         uint _17887 = min((((_108 + 608u) >> 5u) << 2u), 2147483584u);
         precise float _17888 = 0.5f + float(_17483);
         uint _17890 = uint(_17888);
-        uint _17895 = 4294967040u + _79[512u];
-        bool _17901 = (255u < _79[512u]) ? (!(_826 > _17895)) : true;
+        uint _17895 = 4294967040u + _79[0u];
+        bool _17901 = (255u < _79[0u]) ? (!(_826 > _17895)) : true;
         if (!_17901)
         {
             uint4 _17911 = asuint(table_cbv(asuint(asfloat(_54.Load<uint>((_119 >> 2u) * 4 + 0))), 5u));

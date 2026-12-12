@@ -97,8 +97,33 @@ void list_store(uint slot, uint i, float4 x) { RWBuffer<float4> v = ResourceDesc
 
 // The console's LDS, 640 dwords, by byte address: past them a read gives 0 and a write or an add is dropped.
 groupshared uint lds[640];
+groupshared uint wave_sums[8];
 uint lds_ld(uint a) { uint i = a >> 2u; return i < 640u ? lds[i] : 0u; }
 void lds_st(uint a, uint v) { uint i = a >> 2u; if (i < 640u) lds[i] = v; }
+
+// Exclusive prefix sum within each 64-thread sub-group (replaces O(64) serial LDS walk).
+uint prefix64(uint index, uint t, uint bin)
+{
+    uint lane_count = WaveGetLaneCount();
+    if (lane_count == 64u)
+    {
+        uint below = WavePrefixSum(bin);
+        GroupMemoryBarrierWithGroupSync();
+        return below;
+    }
+    if (lane_count == 32u)
+    {
+        uint wp = WavePrefixSum(bin);
+        uint w = index >> 5u;
+        if (WaveGetLaneIndex() == 31u) wave_sums[w] = wp + bin;
+        GroupMemoryBarrierWithGroupSync();
+        return wp + (((index & 32u) != 0u) ? wave_sums[w - 1u] : 0u);
+    }
+    uint below = 0u;
+    for (uint j = t & ~63u; j != t; ++j) below += lds_ld(j << 2u);
+    GroupMemoryBarrierWithGroupSync();
+    return below;
+}
 
 [numthreads(256, 1, 1)]
 void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
@@ -147,9 +172,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
 
     // The scan (0x12c-0x268).
     uint bin = lds_ld(t4);                      // 0x12c
-    uint below = 0u;                            // 0x138-0x1a8
-    for (uint j = t & ~63u; j != t; ++j) below += lds_ld(j << 2u);
-    GroupMemoryBarrierWithGroupSync();
+    uint below = prefix64(index, t, bin);       // 0x138-0x1a8
     if ((t & 63u) == 63u) lds_st(1028u + ((t >> 6u) << 2u), below + bin);   // 0x1c0-0x1d4
     GroupMemoryBarrierWithGroupSync();            // 0x1e4
     if (t == 0u)                                // 0x1e8-0x240
@@ -198,9 +221,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
 
     // The scan again (0x39c-0x4a8).
     bin = lds_ld(t4);                           // 0x39c
-    below = 0u;                                 // 0x3a4-0x414
-    for (uint j2 = t & ~63u; j2 != t; ++j2) below += lds_ld(j2 << 2u);
-    GroupMemoryBarrierWithGroupSync();
+    below = prefix64(index, t, bin);            // 0x3a4-0x414
     if ((t & 63u) == 63u) lds_st(1028u + ((t >> 6u) << 2u), below + bin);   // 0x41c-0x424
     GroupMemoryBarrierWithGroupSync();            // 0x434
     if (t == 0u)                                // 0x438-0x48c

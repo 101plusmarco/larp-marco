@@ -350,7 +350,9 @@ uint meet_get(uint w, uint k) { return g_meet[meet_set][w][k]; }
 
 bool group_any(bool b)
 {
-    meet_put(0u, WaveActiveAnyTrue(b) ? 1u : 0u);
+    bool w = WaveActiveAnyTrue(b);
+    if (wave_n == 1u) return w;
+    meet_put(0u, w ? 1u : 0u);
     GroupMemoryBarrierWithGroupSync();
     uint r = 0u;
     for (uint k = 0u; k < wave_n; k++) r |= meet_get(k, 0u);
@@ -359,7 +361,9 @@ bool group_any(bool b)
 }
 uint group_count(bool act)
 {
-    meet_put(0u, WaveActiveCountBits(act));
+    uint w = WaveActiveCountBits(act);
+    if (wave_n == 1u) return w;
+    meet_put(0u, w);
     GroupMemoryBarrierWithGroupSync();
     uint r = 0u;
     for (uint k = 0u; k < wave_n; k++) r += meet_get(k, 0u);
@@ -369,8 +373,11 @@ uint group_count(bool act)
 // The least of lo and the greatest of hi over the lanes in act.
 uint2 group_min_max(bool act, uint lo, uint hi)
 {
-    meet_put(0u, WaveActiveMin(act ? lo : 0xffffffffu));
-    meet_put(1u, WaveActiveMax(act ? hi : 0u));
+    uint wl = WaveActiveMin(act ? lo : 0xffffffffu);
+    uint wh = WaveActiveMax(act ? hi : 0u);
+    if (wave_n == 1u) return uint2(wl, wh);
+    meet_put(0u, wl);
+    meet_put(1u, wh);
     GroupMemoryBarrierWithGroupSync();
     uint2 r = uint2(0xffffffffu, 0u);
     for (uint k = 0u; k < wave_n; k++) r = uint2(min(r.x, meet_get(k, 0u)), max(r.y, meet_get(k, 1u)));
@@ -381,13 +388,27 @@ uint2 group_min_max(bool act, uint lo, uint hi)
 struct Sums { float3 s, t; float n; };
 Sums group_sums(bool act, float3 s, float3 t)
 {
-    meet_put(0u, asuint(WaveActiveSum(act ? s.x : 0.0f)));
-    meet_put(1u, asuint(WaveActiveSum(act ? s.y : 0.0f)));
-    meet_put(2u, asuint(WaveActiveSum(act ? s.z : 0.0f)));
-    meet_put(3u, asuint(WaveActiveSum(act ? t.x : 0.0f)));
-    meet_put(4u, asuint(WaveActiveSum(act ? t.y : 0.0f)));
-    meet_put(5u, asuint(WaveActiveSum(act ? t.z : 0.0f)));
-    meet_put(6u, WaveActiveCountBits(act));
+    float sx = WaveActiveSum(act ? s.x : 0.0f);
+    float sy = WaveActiveSum(act ? s.y : 0.0f);
+    float sz = WaveActiveSum(act ? s.z : 0.0f);
+    float tx = WaveActiveSum(act ? t.x : 0.0f);
+    float ty = WaveActiveSum(act ? t.y : 0.0f);
+    float tz = WaveActiveSum(act ? t.z : 0.0f);
+    uint wn = WaveActiveCountBits(act);
+    if (wave_n == 1u) {
+        Sums r;
+        r.s = float3(sx, sy, sz);
+        r.t = float3(tx, ty, tz);
+        r.n = float(wn);
+        return r;
+    }
+    meet_put(0u, asuint(sx));
+    meet_put(1u, asuint(sy));
+    meet_put(2u, asuint(sz));
+    meet_put(3u, asuint(tx));
+    meet_put(4u, asuint(ty));
+    meet_put(5u, asuint(tz));
+    meet_put(6u, wn);
     GroupMemoryBarrierWithGroupSync();
     P float3 rs = float3(asfloat(meet_get(0u, 0u)), asfloat(meet_get(0u, 1u)), asfloat(meet_get(0u, 2u)));
     P float3 rt = float3(asfloat(meet_get(0u, 3u)), asfloat(meet_get(0u, 4u)), asfloat(meet_get(0u, 5u)));
@@ -453,7 +474,7 @@ struct Setup
     bool fog, f3c, fc8, f1c4, f88, casc3, f3c3, f778;
 };
 
-Setup setup(uint lx, uint ly, uint3 gid)
+Setup setup(uint px, uint py, float u, float v, float4 g160, float4 g100)
 {
     Setup k;
     Cbv b2c0 = cB_2c0;
@@ -462,16 +483,10 @@ Setup setup(uint lx, uint ly, uint3 gid)
     Raw a1e0 = rA_1e0;
     Cbv a980 = cA_980;
 
-    k.px = (gid.x << 3u) + lx;                                    // 0x2c
-    k.py = (gid.y << 3u) + ly;                                    // 0x3c
-    P float fx0 = float(k.px) + 0.5f;                             // 0x84, 0xa0
-    P float fy0 = float(k.py) + 0.5f;
-    k.u = fx0 * cbv_f(b2c0, 0x18u);                               // 0xac v_mul_f32
-    k.v = fy0 * cbv_f(b2c0, 0x1cu);                               // 0xb0
-    Texture2D<float4> t160 = ResourceDescriptorHeap[sB_160];
-    Texture2D<float4> t100 = ResourceDescriptorHeap[sB_100];
-    float4 g160 = t160.GatherRed(samp_a, float2(k.u, k.v));      // 0xc0
-    float4 g100 = t100.GatherRed(samp_a, float2(k.u, k.v));      // 0xc8
+    k.px = px;                                                    // 0x2c
+    k.py = py;                                                    // 0x3c
+    k.u = u;                                                      // 0xac
+    k.v = v;                                                      // 0xb0
     P float m18 = fmax_c(fmax_c(fmax_c(g160.x, g160.y), g160.z), g160.w);   // 0x194, 0x1b0
     P float m19 = fmax_c(fmax_c(fmax_c(g100.x, g100.y), g100.z), g100.w);   // 0x19c, 0x1b4
     bool front = m18 > m19;                                       // 0x1b8: B+0x160 lies in front of B+0x100
@@ -2595,38 +2610,50 @@ void run_copy(bool inc, uint lx, uint ly)
 void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
 {
     uint lx = idx & 7u, ly = (idx >> 3u) & 7u;                    // console thread
-    if (idx == 0u) g_count = 0u;
-    GroupMemoryBarrierWithGroupSync();
-    // Each host wave's own dword of the meetings: its number in the order the waves take one.
-    uint first = 0u;
-    if (WaveIsFirstLane()) InterlockedAdd(g_count, 1u, first);
-    wave_id = WaveReadLaneFirst(first);
     wave_n = (64u + WaveGetLaneCount() - 1u) / WaveGetLaneCount();
     meet_set = 0u;
-    views_init();
+    if (wave_n == 1u) {
+        wave_id = 0u;
+    } else {
+        if (idx == 0u) g_count = 0u;
+        GroupMemoryBarrierWithGroupSync();
+        // Each host wave's own dword of the meetings: its number in the order the waves take one.
+        uint first = 0u;
+        if (WaveIsFirstLane()) InterlockedAdd(g_count, 1u, first);
+        wave_id = WaveReadLaneFirst(first);
+    }
 
-    // 0x0-0x190: the pixel, its depths, and which copy takes it.
-    Cbv b2c0 = cB_2c0;
+    // 0x0-0x190: check dry tiles before loading the full descriptor set or running the 1,500-line setup().
+    Cbv b2c0 = cbv(tbl_b(0x2c0u));
+    cB_2c0 = b2c0;
     uint px = (gid.x << 3u) + lx, py = (gid.y << 3u) + ly;
     uint w = uint(cbv_f(b2c0, 0x10u)), h = uint(cbv_f(b2c0, 0x14u));   // 0x54, 0x58
     bool live = !(w <= px || h <= py);                            // 0x5c-0x74
-    K = setup(lx, ly, gid);
+    P float u = (float(px) + 0.5f) * cbv_f(b2c0, 0x18u);          // 0xac
+    P float v = (float(py) + 0.5f) * cbv_f(b2c0, 0x1cu);          // 0xb0
+    float4 g160 = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 g100 = float4(0.0f, 0.0f, 0.0f, 0.0f);
     bool copy1 = false, copy2 = false;
     if (live) {
-        Texture2D<float4> t160 = ResourceDescriptorHeap[sB_160];
-        Texture2D<float4> t100 = ResourceDescriptorHeap[sB_100];
-        float4 g160 = t160.GatherRed(samp_a, float2(K.u, K.v));   // 0xc0
-        float4 g100 = t100.GatherRed(samp_a, float2(K.u, K.v));   // 0xc8
+        Texture2D<float4> t160 = ResourceDescriptorHeap[min(tbl_b(0x160u), NULL_SLOT)];
+        Texture2D<float4> t100 = ResourceDescriptorHeap[min(tbl_b(0x100u), NULL_SLOT)];
+        g160 = t160.GatherRed(samp_a, float2(u, v));              // 0xc0
+        g100 = t100.GatherRed(samp_a, float2(u, v));              // 0xc8
         bool dry160 = g160.x == 0.0f && g160.y == 0.0f && g160.z == 0.0f && g160.w == 0.0f;   // 0xd4-0x100
         bool dry100 = g100.x == 0.0f && g100.y == 0.0f && g100.z == 0.0f && g100.w == 0.0f;   // 0x10c-0x134
         if (dry160 && dry100) {
-            RWTexture2D<float4> o260 = ResourceDescriptorHeap[sB_260];
-            RWTexture2D<float4> o240 = ResourceDescriptorHeap[sB_240];
+            RWTexture2D<float4> o260 = ResourceDescriptorHeap[min(tbl_b(0x260u), NULL_SLOT)];
+            RWTexture2D<float4> o240 = ResourceDescriptorHeap[min(tbl_b(0x240u), NULL_SLOT)];
             o260[uint2(px, py)] = float4(0.0f, 0.0f, 0.0f, 0.0f);   // 0x178
             o240[uint2(px, py)] = float4(1.0f, 1.0f, 1.0f, 0.0f);   // 0x180
         }
         copy1 = dry160 && !dry100;
         copy2 = !dry160;
+    }
+    if (!group_any(copy1 || copy2)) return;
+    views_init();
+    if (copy1 || copy2) {
+        K = setup(px, py, u, v, g160, g100);
     }
     run_copy(copy1, lx, ly);                                      // 0x194-0x587c
     run_copy(copy2, lx, ly);                                      // 0x5888-0xaef0

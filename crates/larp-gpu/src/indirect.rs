@@ -37,7 +37,9 @@
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{D3D_SHADER_MACRO, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::{PCSTR, s};
+#[cfg(any(feature = "diagnostics", test))]
+use windows::core::PCSTR;
+use windows::core::s;
 
 use crate::host::{HostList, host};
 
