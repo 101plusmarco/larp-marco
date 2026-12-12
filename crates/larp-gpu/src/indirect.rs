@@ -35,9 +35,9 @@
 //! the title needs more.
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
+use windows::Win32::Graphics::Direct3D::{D3D_SHADER_MACRO, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::s;
+use windows::core::{PCSTR, s};
 
 use crate::host::{HostList, host};
 
@@ -173,6 +173,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
+#ifdef DIAGNOSTICS
     if (active && rkind > 2 && asked != 0) {
         // Diagnostics, in the budget buffer's next words (below): the
         // largest group count a mesh record asked for, and the groups
@@ -181,6 +182,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         InterlockedMax(largest_asked, asked, was);
         InterlockedAdd(all_asked, min(asked, 1u << 24), was);
     }
+#endif
     // The group's own records: none for a group past a count buffer's
     // count (an execution may ask for thousands and count a few), which
     // touches the budget not at all, as its threads did not before.
@@ -246,6 +248,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
     GroupMemoryBarrierWithGroupSync();
     bool over = active && group_all_fit == 0u && fits[gi] == 0u;
+#ifdef DIAGNOSTICS
     if (active) {
         // Diagnostics, budget words 5 and 6: aggregate changed records in
         // group-shared memory instead of issuing per-thread global atomics,
@@ -275,6 +278,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             InterlockedAdd(budget[5], changed_count, was);
         }
     }
+#endif
     if (!active) {
         return;
     }
@@ -354,17 +358,26 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; out pointers ours.
+    #[cfg(any(feature = "diagnostics", test))]
+    let defines = [
+        D3D_SHADER_MACRO { Name: s!("DIAGNOSTICS"), Definition: s!("1") },
+        D3D_SHADER_MACRO { Name: PCSTR::null(), Definition: PCSTR::null() },
+    ];
+    #[cfg(any(feature = "diagnostics", test))]
+    let defines_ptr = Some(defines.as_ptr());
+    #[cfg(not(any(feature = "diagnostics", test)))]
+    let defines_ptr: Option<*const D3D_SHADER_MACRO> = None;
+    // SAFETY: the source, macro table, and names live through the call; out pointers ours.
     let compiled = unsafe {
         D3DCompile(
             source.as_ptr().cast(),
             source.len(),
             s!("clamp"),
-            None,
+            defines_ptr,
             None,
             s!("main"),
             s!("cs_5_1"),
-            0,
+            crate::host::fxc_compile_flags(),
             0,
             &mut code,
             Some(&mut errors),

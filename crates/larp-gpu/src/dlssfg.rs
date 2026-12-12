@@ -2498,35 +2498,43 @@ pub(crate) fn present(
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
-            list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            let mut pre_copy = Vec::with_capacity(1 + pictures.over.len());
+            pre_copy.push(transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST));
+            for (ours, _) in &pictures.over {
+                pre_copy.push(transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST));
+            }
+            list.ResourceBarrier(&pre_copy);
             list.CopyResource(&pictures.kept, &shown.texture);
             for ((ours, _), plane) in pictures.over.iter().zip(over) {
-                list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
                 list.CopyResource(ours, &plane.0.texture);
-                list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
             }
             crate::barriers::record_textures(list, &unread);
-            list.ResourceBarrier(&[transition(
+            let mut post_copy = Vec::with_capacity(
+                1 + pictures.over.len()
+                    + if feature.is_some() { pictures.generated.len() + usize::from(hudless.is_some()) } else { 0 },
+            );
+            for (ours, _) in &pictures.over {
+                post_copy.push(transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST));
+            }
+            post_copy.push(transition(
                 &pictures.kept,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            )]);
-            if let Some(feature) = &feature {
-                let to_write: Vec<_> = pictures
-                    .generated
-                    .iter()
-                    .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
-                    .collect();
-                list.ResourceBarrier(&to_write);
-                // The colour without the interface, read by the evaluation
-                // (ours, a copy's destination at rest).
+            ));
+            if feature.is_some() {
+                for g in &pictures.generated {
+                    post_copy.push(transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                }
                 if let Some(hudless) = &hudless {
-                    list.ResourceBarrier(&[transition(
+                    post_copy.push(transition(
                         hudless,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    )]);
+                    ));
                 }
+            }
+            list.ResourceBarrier(&post_copy);
+            if let Some(feature) = &feature {
                 zones.mark(list, feature.made_for.generator.card_name());
                 match &feature.of {
                     Of::Ngx(ngx) => {
@@ -2610,21 +2618,30 @@ pub(crate) fn present(
                         failure = context.generate(list, &frame).err();
                     }
                 }
-                let to_show: Vec<_> = pictures
-                    .generated
-                    .iter()
-                    .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
-                    .collect();
-                list.ResourceBarrier(&to_show);
+                let mut to_show = Vec::with_capacity(pictures.generated.len() + usize::from(hudless.is_some()) + 1);
+                for g in &pictures.generated {
+                    to_show.push(transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST));
+                }
                 if let Some(hudless) = &hudless {
-                    list.ResourceBarrier(&[transition(
+                    to_show.push(transition(
                         hudless,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                         D3D12_RESOURCE_STATE_COPY_DEST,
-                    )]);
+                    ));
                 }
+                to_show.push(transition(
+                    &pictures.kept,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    PICTURE_REST,
+                ));
+                list.ResourceBarrier(&to_show);
+            } else {
+                list.ResourceBarrier(&[transition(
+                    &pictures.kept,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    PICTURE_REST,
+                )]);
             }
-            list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
     // What the list names, until it has run.

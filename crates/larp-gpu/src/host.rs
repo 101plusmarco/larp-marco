@@ -4016,7 +4016,7 @@ pub(crate) fn compile(
             None,
             entry,
             target,
-            0,
+            fxc_compile_flags(),
             0,
             &mut code,
             Some(&mut errors),
@@ -4946,8 +4946,8 @@ cbuffer Span : register(b0) {
     uint out_at;
     uint compare;
 };
-StructuredBuffer<uint> now : register(t0);
-RWStructuredBuffer<uint> hashes : register(u0);
+StructuredBuffer<uint4> now : register(t0);
+RWStructuredBuffer<uint4> hashes : register(u0);
 RWStructuredBuffer<uint> differs : register(u1);
 groupshared uint4 part[64];
 [numthreads(64, 1, 1)]
@@ -4961,8 +4961,7 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
     uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) ^ ((t + 1u) * 0x9E3779B1u);
     [loop]
     for (uint at = lo + t * 16u; at < hi; at += 1024u) {
-        uint w = at / 4u;
-        uint4 v = uint4(now[w], now[w + 1u], now[w + 2u], now[w + 3u]);
+        uint4 v = now[at >> 4u];
         h = (h ^ v) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
         h = h.yzwx ^ (h >> 15);
     }
@@ -4974,27 +4973,23 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
     h ^= h >> 16;
     part[t] = h;
     GroupMemoryBarrierWithGroupSync();
-    if (t != 0u || group.x >= pieces) return;
-    uint4 all = uint4(0u, 0u, 0u, 0u);
-    [loop]
-    for (uint i = 0u; i < 64u; i++) {
-        all += part[i];
+    [unroll]
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (t < s) {
+            part[t] += part[t + s];
+        }
+        GroupMemoryBarrierWithGroupSync();
     }
-    uint hw = piece * 4u;
+    if (t != 0u || group.x >= pieces) return;
+    uint4 all = part[0];
     if (compare != 0u) {
-        uint4 old = uint4(hashes[hw], hashes[hw + 1u], hashes[hw + 2u], hashes[hw + 3u]);
+        uint4 old = hashes[piece];
         differs[(out_at / 4u) + group.x] = any(all != old) ? 1u : 0u;
         if (compare == 2u) {
-            hashes[hw] = all.x;
-            hashes[hw + 1u] = all.y;
-            hashes[hw + 2u] = all.z;
-            hashes[hw + 3u] = all.w;
+            hashes[piece] = all;
         }
     } else {
-        hashes[hw] = all.x;
-        hashes[hw + 1u] = all.y;
-        hashes[hw + 2u] = all.z;
-        hashes[hw + 3u] = all.w;
+        hashes[piece] = all;
     }
 }
 "#;
@@ -5105,10 +5100,10 @@ cbuffer Span : register(b0) {
     uint slots;    // slots of `fetched`
     uint groups;   // groups dispatched
 };
-StructuredBuffer<uint> now : register(t0);
+StructuredBuffer<uint4> now : register(t0);
 RWStructuredBuffer<uint> differs : register(u0);
 RWStructuredBuffer<uint> table : register(u1);
-RWStructuredBuffer<uint> fetched : register(u2);
+RWStructuredBuffer<uint4> fetched : register(u2);
 groupshared uint ticket;
 [numthreads(64, 1, 1)]
 void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
@@ -5126,7 +5121,6 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
         }
         GroupMemoryBarrierWithGroupSync();
         uint k = ticket;
-        GroupMemoryBarrierWithGroupSync();
         if (k != NONE && (k - landed) < slots) {
             uint piece = first + i;
             uint lo = piece * 65536u;
@@ -5134,16 +5128,14 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
             uint hi = min((piece + 1u) * 65536u - skew, size);
             lo = lo & ~15u;
             hi = (hi + 15u) & ~15u;
-            uint into = (k % slots) * (SLOT / 4u);
+            uint into = (k % slots) * (SLOT / 16u);
             [loop]
             for (uint at = lo + t * 16u; at < hi; at += 1024u) {
-                uint w = at / 4u;
-                uint d = into + (at - lo) / 4u;
-                fetched[d] = now[w];
-                fetched[d + 1u] = now[w + 1u];
-                fetched[d + 2u] = now[w + 2u];
-                fetched[d + 3u] = now[w + 3u];
+                fetched[into + ((at - lo) >> 4u)] = now[at >> 4u];
             }
+        }
+        if (i + groups < pieces) {
+            GroupMemoryBarrierWithGroupSync();
         }
     }
 }
@@ -8699,10 +8691,10 @@ impl Host {
         // with the list until this one has).
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
+                let uavs = unique_uav_barriers(owned.iter().map(|send| &send.copy.buffer));
+                if !uavs.is_empty() {
+                    list.ResourceBarrier(&uavs);
+                }
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
@@ -8788,7 +8780,10 @@ impl Host {
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 // What shaders of submissions before wrote, first.
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+                let uavs = unique_uav_barriers(owned.iter().map(|send| &send.copy.buffer));
+                if !uavs.is_empty() {
+                    list.ResourceBarrier(&uavs);
+                }
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
@@ -9551,7 +9546,7 @@ impl Host {
                 None,
                 windows::core::s!("main"),
                 windows::core::s!("cs_5_1"),
-                0,
+                fxc_compile_flags(),
                 0,
                 &mut code,
                 Some(&mut errors),
@@ -9621,7 +9616,7 @@ impl Host {
                     None,
                     windows::core::s!("main"),
                     windows::core::s!("cs_5_1"),
-                    0,
+                    fxc_compile_flags(),
                     0,
                     &mut code,
                     None,
@@ -9960,15 +9955,12 @@ impl Host {
                     list.Reset(allocator, None)?;
                     crate::cardzones::layer(list, false, "layer: compare of card copies");
                     // What the submission's shaders wrote, first.
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(None),
-                            }),
-                        },
-                    }]);
+                    let uavs = unique_uav_barriers(
+                        plan.ranges.iter().filter(|r| r.compared).map(|r| &r.shadow.buffer),
+                    );
+                    if !uavs.is_empty() {
+                        list.ResourceBarrier(&uavs);
+                    }
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
@@ -9988,15 +9980,7 @@ impl Host {
                     // every compare of the list, the pieces they flagged go
                     // to slots in the PC's memory.
                     if flown && let Some(inflight) = &work.inflight {
-                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                    pResource: std::mem::ManuallyDrop::new(None),
-                                }),
-                            },
-                        }]);
+                        list.ResourceBarrier(&[uav_barrier_for(&work.differs.0)]);
                         list.SetComputeRootSignature(&inflight.root);
                         list.SetPipelineState(&inflight.pso);
                         list.SetComputeRootUnorderedAccessView(2, work.differs.0.GetGPUVirtualAddress());
@@ -13023,10 +13007,10 @@ impl HostList {
                 // common state, taken to the copy state by the copy),
                 // which the list's draws then read.
                 FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
+                let uavs = unique_uav_barriers(fills.iter().map(|(_, _, shadow, _, _)| &shadow.buffer));
+                if !uavs.is_empty() {
+                    list.ResourceBarrier(&uavs);
+                }
                 let mut chunks: Vec<&ID3D12Resource> = Vec::new();
                 for (chunk, at, shadow, from, len) in &fills {
                     list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
@@ -19546,6 +19530,32 @@ pub(crate) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRI
     }
 }
 
+/// Deduplicated resource-scoped UAV barriers for `resources`, preserving first-seen order.
+pub(crate) fn unique_uav_barriers<'a>(
+    resources: impl IntoIterator<Item = &'a ID3D12Resource>,
+) -> Vec<D3D12_RESOURCE_BARRIER> {
+    let mut seen: Vec<*mut std::ffi::c_void> = Vec::new();
+    let mut out: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+    for r in resources {
+        let raw = r.as_raw();
+        if !seen.contains(&raw) {
+            seen.push(raw);
+            out.push(uav_barrier_for(r));
+        }
+    }
+    out
+}
+
+/// FXC compile optimization flags for embedded HLSL (`cs_5_1` / `vs_5_1` / `ps_5_1`):
+/// `/O3` on native Windows, default (`0`) under Wine/vkd3d-shader.
+pub(crate) fn fxc_compile_flags() -> u32 {
+    if on_wine() {
+        0
+    } else {
+        windows::Win32::Graphics::Direct3D::Fxc::D3DCOMPILE_OPTIMIZATION_LEVEL3
+    }
+}
+
 /// A window of the given client size, owned by its own message thread.
 fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -21440,5 +21450,42 @@ mod graphics_queue_lock_tests {
         assert_eq!(spans.len(), 2);
         assert_eq!((spans[0].first, spans[0].pieces, spans[0].skew), (5, 5, 12));
         assert_eq!((spans[1].first, spans[1].pieces, spans[1].skew), (12, 1, 12));
+    }
+
+    #[test]
+    fn card_shaders_use_uint4_and_compile() {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        use windows::core::{PCSTR, s};
+
+        assert!(super::CARD_COMPARE_WIDE.contains("StructuredBuffer<uint4> now"));
+        assert!(super::CARD_COMPARE_WIDE.contains("RWStructuredBuffer<uint4> hashes"));
+        assert!(super::CARD_FETCH.contains("StructuredBuffer<uint4> now"));
+        assert!(super::CARD_FETCH.contains("RWStructuredBuffer<uint4> fetched"));
+
+        for (name, src) in [("CARD_COMPARE_WIDE", super::CARD_COMPARE_WIDE), ("CARD_FETCH", super::CARD_FETCH)] {
+            let mut code: Option<ID3DBlob> = None;
+            let mut errors: Option<ID3DBlob> = None;
+            // SAFETY: static HLSL source and literals live through the call.
+            let res = unsafe {
+                D3DCompile(
+                    src.as_ptr().cast(),
+                    src.len(),
+                    PCSTR::null(),
+                    None,
+                    None,
+                    s!("main"),
+                    s!("cs_5_1"),
+                    super::fxc_compile_flags(),
+                    0,
+                    &mut code,
+                    Some(&mut errors),
+                )
+            };
+            assert!(res.is_ok(), "{name} failed to compile: {res:?}");
+            let blob = code.expect("compiled DXBC blob");
+            // SAFETY: valid COM blob returned by D3DCompile.
+            assert!(unsafe { blob.GetBufferSize() } > 0, "{name} produced empty bytecode");
+        }
     }
 }

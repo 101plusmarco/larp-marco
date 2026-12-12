@@ -26,7 +26,7 @@ use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-use crate::host::transition;
+use crate::host::{transition, uav_barrier_for};
 
 const SOURCE: &str = include_str!("mvfg.hlsl");
 
@@ -518,64 +518,81 @@ impl Context {
         }
 
         let groups = |s: [u32; 2]| (s[0].div_ceil(8), s[1].div_ceil(8));
-        let all_uav = D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
-            },
-        };
         // SAFETY: an open list; our heap, root signature and pipelines, live for the run; tables written above;
         // resources that live at least as long as the list (the context's, kept by the caller until its lists have
         // run; the caller's inputs and pictures, likewise).
         unsafe {
-            let dispatch = |pass: usize, table: D3D12_GPU_DESCRIPTOR_HANDLE, c: &Constants, size: [u32; 2]| {
+            let dispatch = |pass: usize,
+                            table: D3D12_GPU_DESCRIPTOR_HANDLE,
+                            c: &Constants,
+                            size: [u32; 2],
+                            barrier: Option<&ID3D12Resource>| {
                 list.SetPipelineState(&shared.pipelines[pass]);
                 list.SetComputeRoot32BitConstants(0, CONSTANTS, (c as *const Constants).cast(), 0);
                 list.SetComputeRootDescriptorTable(1, table);
                 let (x, y) = groups(size);
                 list.Dispatch(x, y, 1);
-                list.ResourceBarrier(std::slice::from_ref(&all_uav));
+                if let Some(res) = barrier {
+                    list.ResourceBarrier(&[uav_barrier_for(res)]);
+                }
             };
             list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
             list.SetComputeRootSignature(&shared.root);
             if !show_b {
-                dispatch(PREP, tables[0], &base, f.render);
+                dispatch(PREP, tables[0], &base, f.render, Some(&self.dilated));
             }
             for (k, &table) in tables.iter().enumerate() {
                 let mut c = base;
                 c.t = (k + 1) as f32 / (count + 1) as f32;
                 if !show_b {
-                    dispatch(CLEAR, table, &c, f.render);
-                    dispatch(KEYS, table, &c, f.render);
-                    dispatch(SCATTER, table, &c, f.render);
+                    dispatch(CLEAR, table, &c, f.render, Some(&self.keys));
+                    dispatch(KEYS, table, &c, f.render, Some(&self.keys));
+                    dispatch(SCATTER, table, &c, f.render, Some(&self.levels[0]));
+                    list.SetPipelineState(&shared.pipelines[DOWN]);
+                    list.SetComputeRootDescriptorTable(1, table);
                     for l in 0..LEVELS {
                         c.level = l as u32;
-                        dispatch(DOWN, table, &c, self.level_size[l + 1]);
+                        list.SetComputeRoot32BitConstants(0, CONSTANTS, (&c as *const Constants).cast(), 0);
+                        let (x, y) = groups(self.level_size[l + 1]);
+                        list.Dispatch(x, y, 1);
+                        list.ResourceBarrier(&[uav_barrier_for(&self.levels[l + 1])]);
                     }
+                    list.SetPipelineState(&shared.pipelines[UP]);
+                    list.SetComputeRootDescriptorTable(1, table);
                     for l in (0..LEVELS).rev() {
                         c.level = l as u32;
-                        dispatch(UP, table, &c, self.level_size[l]);
+                        list.SetComputeRoot32BitConstants(0, CONSTANTS, (&c as *const Constants).cast(), 0);
+                        let (x, y) = groups(self.level_size[l]);
+                        list.Dispatch(x, y, 1);
+                        list.ResourceBarrier(&[uav_barrier_for(&self.levels[l])]);
                     }
                     c.level = 0;
                 }
-                dispatch(RESOLVE, table, &c, f.size);
+                // `f.outputs[k]` is transitioned `UAV -> PICTURE_REST` right after `generate()`;
+                // only separate `RESOLVE` reading `levels[0]` from the next frame's `SCATTER`.
+                let after_resolve = (!show_b && k + 1 < count).then_some(&self.levels[0]);
+                dispatch(RESOLVE, table, &c, f.size, after_resolve);
             }
-            // This frame becomes the frame before.
-            let copy = |from: &ID3D12Resource, to: &ID3D12Resource| {
-                list.ResourceBarrier(&[
-                    transition(from, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                    transition(to, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-                ]);
-                list.CopyResource(to, from);
-                list.ResourceBarrier(&[
-                    transition(from, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                    transition(to, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
-                ]);
-            };
-            copy(f.picture, &history.picture);
-            copy(f.depth, &depth_a);
-            copy(f.vectors, &vectors_a);
+            // This frame becomes the frame before: batch all 6 pre-copy and 6 post-copy transitions.
+            list.ResourceBarrier(&[
+                transition(f.picture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&history.picture, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                transition(f.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&depth_a, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                transition(f.vectors, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&vectors_a, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            list.CopyResource(&history.picture, f.picture);
+            list.CopyResource(&depth_a, f.depth);
+            list.CopyResource(&vectors_a, f.vectors);
+            list.ResourceBarrier(&[
+                transition(f.picture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(&history.picture, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
+                transition(f.depth, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(&depth_a, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
+                transition(f.vectors, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(&vectors_a, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
+            ]);
         }
         history.render = f.render;
         history.vectors_scale = f.vectors_scale;

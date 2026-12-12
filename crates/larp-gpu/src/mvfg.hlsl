@@ -146,8 +146,10 @@ void splat(float2 pos, uint key, float4 v)
             continue;
         const uint i = uint(q.y) * rsz.x + uint(q.x);
 #if PASS == 2
-        uint was;
-        InterlockedMax(keys[i], key, was);
+        if (key > keys[i]) {
+            uint was;
+            InterlockedMax(keys[i], key, was);
+        }
 #else
         if (keys[i] == key)
             lvl[0][q] = v;
