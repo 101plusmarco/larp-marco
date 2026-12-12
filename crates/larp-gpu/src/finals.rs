@@ -436,6 +436,17 @@ pub(crate) fn touches(from: usize, to: usize) -> bool {
     FINALS.may_meet(from, to)
 }
 
+/// Exact overlap check against the `FINALS` table for tests.
+///
+/// Unlike [`touches`], which is a conservative lock-free bounding-box probe
+/// (`[min, max)` per class + returns `true` during concurrent seqlock writes),
+/// this checks the actual `BTreeMap` under the read lock so parallel tests with
+/// disjoint address ranges never observe false positives from each other.
+#[cfg(test)]
+pub(crate) fn overlaps(from: usize, to: usize) -> bool {
+    has_overlapping(&finals().map, from, to)
+}
+
 /// Whether `map` contains any final range sharing a byte with `[from, to)`.
 #[inline]
 fn has_overlapping(map: &BTreeMap<usize, Arc<Final>>, from: usize, to: usize) -> bool {
