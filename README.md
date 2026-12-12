@@ -6,23 +6,29 @@
 
 **larp-marco** is an independent, performance- and stability-focused fork of [LarpCity](https://github.com/larpcity/larp) (itself derived from [VIctory](https://github.com/Marvisak/VIctory) and CNF's original `larp`), a compatibility layer that runs an Xbox Series title natively on Windows from files the user supplies.
 
-A release build of **larp-marco** identifies itself as `LarpCity v1.1.0-marco` in the window title bar and logs `larp build v1.1.0-marco` on startup (local builds without `LARP_BUILD` show `dev`). All runtime filenames and switches remain compatible with existing Larp folders (`larp.exe`, `options.ini`, `controls.ini`, `game-dir.txt`, `data\`, `cache\`, and `LARP_*` environment variables).
+A release build of **larp-marco** identifies itself as `LarpCity v1.2.0-marco` in the window title bar and logs `larp build v1.2.0-marco` on startup (local builds without `LARP_BUILD` show `dev`). All runtime filenames and switches remain compatible with existing Larp folders (`larp.exe`, `options.ini`, `controls.ini`, `game-dir.txt`, `data\`, `cache\`, and `LARP_*` environment variables).
 
 **This repository contains no game files, code, or assets.** You must provide your own copy of the game. This project is not affiliated with or endorsed by the game's developer or publisher.
 
 ---
 
-## What's Different in `larp-marco` (v1.1.0)
+## What's Different in `larp-marco` (v1.2.0)
 
 ### Graphics Settings ~5 FPS Drop Fix
 - Fixed persistent severe FPS drops (~5 FPS until restarting the game) when changing graphics settings mid-session.
 - Reclaims VRAM synchronously on frame resets and alias-pool replacements, fixes ray-tracing `LIVE` and `HEAP_SLOTS` leaks, enforces create-before-destroy ordering in DLSS / DLSS-FG / hudless / sharpen paths, prevents Streamline from retaining DLSS-FG resources when disabled, and adds `ResizeBuffers` backoff.
 
-### GPU & Ray-Tracing Performance
-- **Tight, batched GPU barriers:** Batches legacy texture `ResourceBarrier` transitions with tight sync/access masks instead of one-by-one `SYNC_ALL`/`ACCESS_COMMON` stalls; removes redundant copy barriers.
-- **Scoped UAV & mip batching:** Replaces global NULL UAV barriers in card constant updates and RT build batches with resource-scoped UAV barriers; wave-batches independent mip upload/copy barriers.
-- **Ray-tracing hot path:** Caches `DEFAULT`-heap VRAM descriptor tables (`VramTable`), shares COW `Arc<Range>` backing during static BLAS compaction, coalesces `TRIANGLES` vertex loads (`Load2`), and uses direct `list7` calls.
+### GPU Compute, Barriers & Ray-Tracing Performance
+- **Eliminated global GPU stalls:** Replaces remaining global NULL UAV barriers across card hashing/fetching, readbacks, RT job sizing, and MVFG with exact resource-scoped UAV barriers; batches legacy texture transitions, mip uploads, MVFG history copies, and DLSS-FG transitions.
+- **Vectorized internal compute shaders (`/O3` on native Windows):** Upgrades `CARD_COMPARE_WIDE`, `CARD_FETCH`, and RT `COPY` to `uint4` structured buffers with parallel tree reduction; vectorizes RT `INSTANCES`/`DECODE`/`TRIANGLES` reads; gates diagnostic indirect-meshlet atomics out of release builds; hoists MVFG PSO/root-table binds out of loops.
+- **Ray-tracing hot path:** Caches `DEFAULT`-heap VRAM descriptor tables (`VramTable`), shares COW `Arc<Range>` backing during static BLAS compaction, and uses direct `list7` calls.
 - **F9 overlay & root signature:** Tracks back-buffer state across overlay rendering to avoid 4-barrier ping-pong when F9 is shown; marks `SLOT_TABLES` (`t252`) `DATA_STATIC_WHILE_SET_AT_EXECUTE`.
+
+### HLSL Replacement Compute Shaders (`bin\shader-replace\`, `Cache: FULL`)
+- **Zero-barrier Wave32 GI shader binning:** Replaces the 10-barrier-per-iteration histogram waterfall loop across 4 `ScreenProbes_TraceRays_BVH_*_ShaderBinning*` shaders with `WaveReadLaneFirst` + `WaveActiveCountBits` coalescing and removes 4 KiB dead `groupshared` arrays.
+- **Transmission volumetrics early-out:** Skips loading 53 descriptors and running the 1,500-line `setup()` on completely dry 8×8 tiles (and dry lanes) across all 3 `CS_TransmissionVolumetrics*` shaders; eliminates duplicate `GatherRed` fetches.
+- **Shadow ray tracing (`trace_shadow_rays.hlsli`):** Caches buffer handles and `view_shifts` across all 5 `CS_TraceShadowRays_*` passes (removing 53 of 57 redundant shift loads), deduplicates record/UV-scale loads, and widens contiguous reads to `Load2`/`Load3`/`Load4`.
+- **TGSM & compute pass cleanup:** Deletes 12 dead write-only 2 KiB `groupshared` arrays and shrinks 4 tail-only arrays (`-13.8 KiB` TGSM) for better SM occupancy; switches `CS_SortRayTiles` prefix sums to `WavePrefixSum`; moves `CS_Gather_Classified_4` uniform LUT setup to a single lane; replaces a 165-line diamond switch in `CS_ShadowRenderTiledCascades` with a 32-entry LUT.
 
 ### CPU Frame Recording, Sync & Streaming
 - **Lower lock contention:** Adds a lock-free reader fast path to title-memory span tracking (`watch`), moves descriptor and title view tables to `RwLock` with clone-free `view_alive` checks, and adds lock-free buffer-slot and format-support fast paths.
@@ -31,8 +37,8 @@ A release build of **larp-marco** identifies itself as `LarpCity v1.1.0-marco` i
 
 ### Runtime GPU Shader Codegen (`Cache: FULL`)
 - **Loop-Invariant Code Motion (LICM):** Hoists loop-invariant pure ALU ops and bounded host-table (`SLOT_TABLES`, `SLOT_SHIFTS`, `SLOT_MEMORY`, `SLOT_STRIDES`) handle chains out of natural loops.
-- **Hardware f16 conversion fast path:** Emits 1-op `dx.op.legacyF32ToF16` when values are provably in f16 range instead of software emulation.
-- **NVIDIA wave32 specialization:** Eliminates dead upper-32-lane work in `first_lane()` on wave32 and keeps uniform handles in `size_view_handle()` on NVIDIA (preserving the AMD workaround behind `!host_nvidia()`).
+- **DXIL constant folding, alignment & store coalescing:** Folds integer constant chains and power-of-two multiplies to shifts, propagates 8/16-byte alignment to provably 16-byte-aligned raw buffer loads/stores, and coalesces adjacent scalar raw stores into vectorized masks (`3`/`7`/`15`).
+- **Hardware f16 & NVIDIA wave32 specialization:** Emits 1-op `dx.op.legacyF32ToF16` when provably in f16 range, eliminates dead upper-32-lane work in `first_lane()` on wave32, and keeps uniform handles in `size_view_handle()` on NVIDIA (preserving the AMD workaround behind `!host_nvidia()`).
 
 ### Codebase Cleanup & Reliability
 - Unified environment boolean switches onto `larp_core::switch`, replaced manual TLS cleanup with RAII guards, removed dead code, deduplicated mip maps, and eliminated parallel unit-test flakiness.
@@ -43,11 +49,11 @@ A release build of **larp-marco** identifies itself as `LarpCity v1.1.0-marco` i
 
 Download from [**Releases**](https://github.com/101plusmarco/larp-marco/releases/latest):
 
-- **First-time install (`FULL` zip, ~130 MB):** `larp-marco-v1.1.0-windows-nvidia-FULL.zip` — complete ready-to-run folder including `bin\larp.exe`, `bin\shader-replace\`, DLSS, FSR, Agility SDK (`D3D12\`), VC++ runtime DLLs, and launcher scripts.
-- **Updating an existing Larp / larp-marco folder (`UPDATE` zip, ~17 MB):** `larp-marco-v1.1.0-windows-nvidia-UPDATE.zip` — replaces `bin\larp.exe`, `bin\shader-replace\`, and launcher scripts while preserving `options.ini`, `controls.ini`, `game-dir.txt`, `user.ps1`/`user.env`, `data\` (saves), `cache\`, and mods.
+- **First-time install (`FULL` zip, ~130 MB):** `larp-marco-v1.2.0-windows-nvidia-FULL.zip` — complete ready-to-run folder including `bin\larp.exe`, `bin\shader-replace\`, DLSS, FSR, Agility SDK (`D3D12\`), VC++ runtime DLLs, and launcher scripts.
+- **Updating an existing Larp / larp-marco folder (`UPDATE` zip, ~18 MB):** `larp-marco-v1.2.0-windows-nvidia-UPDATE.zip` — replaces `bin\larp.exe`, `bin\shader-replace\`, and launcher scripts while preserving `options.ini`, `controls.ini`, `game-dir.txt`, `user.ps1`/`user.env`, `data\` (saves), `cache\`, and mods.
 
 ### First Install Steps
-1. **Extract** `larp-marco-v1.1.0-windows-nvidia-FULL.zip` into a new folder (not inside your game folder).
+1. **Extract** `larp-marco-v1.2.0-windows-nvidia-FULL.zip` into a new folder (not inside your game folder).
 2. **Run `configure.cmd`** once and select your unpacked game folder (containing `game_scarlett_master.exe` and `.rpf` files).
 3. **NVIDIA shader heap (once):** Open **PowerShell as Administrator** in the extracted folder and run:
    ```powershell
@@ -57,7 +63,7 @@ Download from [**Releases**](https://github.com/101plusmarco/larp-marco/releases
 4. **Laptops / hybrid GPUs:** In **Windows Settings → System → Display → Graphics**, add `bin\larp.exe` and set it to **High Performance** (dedicated GPU).
 5. **Launch** with `series-s.cmd` (recommended for 8–12 GB VRAM) or `series-x.cmd` (16 GB+ VRAM). Wait for the shader compilation counter at the top of the window to reach 100% before pressing input.
 
-> **Shader Cache Note (`v1.1.0`):** Because `v1.1.0` updates runtime DXIL codegen (`Cache: FULL`), the first launch rebuilds translated shaders once automatically while reusing driver PSO blobs for unchanged DXIL. **Do not delete `data\` (your saves).**
+> **Shader Cache Note (`v1.2.0`):** Because `v1.2.0` updates both runtime DXIL codegen and replacement shaders (`Cache: FULL`), the first launch rebuilds translated shaders once automatically while reusing driver PSO blobs for unchanged DXIL. **Do not delete `data\` (your saves).**
 
 ### In-Game Hotkeys
 
@@ -100,7 +106,7 @@ Review the archive for any personal paths or settings, then attach `logs\larp-lo
 Requirements: Windows 10/11 x64, Rust (`stable`), Visual Studio C++ Build Tools (MSVC), and Windows 10/11 SDK (`dxc.exe`).
 
 ```powershell
-$env:LARP_BUILD = 'v1.1.0-marco'
+$env:LARP_BUILD = 'v1.2.0-marco'
 cargo test --workspace
 cargo build --release -p larp
 ```
