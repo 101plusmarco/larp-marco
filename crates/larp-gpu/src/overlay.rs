@@ -918,12 +918,15 @@ float4 shade(float4 at : SV_Position) : SV_Target {
     }
 
     /// Records `picture` (RGBA rows `pitch` bytes apart, `size` pixels)
-    /// blended over `back` (a copy destination, left so) at `at`.
+    /// blended over `back` (updating `back_state` to `RENDER_TARGET` only if
+    /// needed, and leaving it there so the caller transitions directly to
+    /// `PRESENT`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw(
         host: &Host,
         list: &ID3D12GraphicsCommandList,
         back: &ID3D12Resource,
+        back_state: &mut D3D12_RESOURCE_STATES,
         format: DXGI_FORMAT,
         (width, height): (u32, u32),
         picture: &ID3D12Resource,
@@ -948,7 +951,10 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         };
         // SAFETY: an open list; live resources; the pass lives as long as the process.
         unsafe {
-            list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            if *back_state != D3D12_RESOURCE_STATE_RENDER_TARGET {
+                list.ResourceBarrier(&[transition(back, *back_state, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                *back_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            }
             list.SetGraphicsRootSignature(&pass.root);
             list.SetPipelineState(&pipeline);
             list.SetGraphicsRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
@@ -965,7 +971,6 @@ float4 shade(float4 at : SV_Position) : SV_Target {
             list.RSSetScissorRects(&[rect]);
             list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
             list.DrawInstanced(3, 1, 0, 0);
-            list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
         }
         true
     }
@@ -1092,15 +1097,14 @@ mod copy {
         })
     }
 
-    /// Records into `list` the copies of the panels shown into `back` (in
-    /// the copy-destination state, `width` x `height` of `format`), drawing
-    /// a panel first if it changed. Returns the buffers copied from, which
-    /// the caller keeps until the list has run; `None` if nothing was
-    /// recorded.
+    /// Records into `list` the panels shown onto `back` (tracking and updating
+    /// `back_state` to avoid redundant `RENDER_TARGET <-> COPY_DEST` barrier
+    /// ping-pong), drawing a panel first if it changed.
     pub(crate) fn record(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
         back: &ID3D12Resource,
+        back_state: &mut D3D12_RESOURCE_STATES,
         format: DXGI_FORMAT,
         width: u32,
         height: u32,
@@ -1109,7 +1113,7 @@ mod copy {
         let buffers: Vec<Held> = PLACES
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
-            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
+            .filter_map(|&place| record_one(host, list, back, back_state, format, texel, width, height, place))
             .collect();
         (!buffers.is_empty()).then_some(buffers)
     }
@@ -1120,6 +1124,7 @@ mod copy {
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
         back: &ID3D12Resource,
+        back_state: &mut D3D12_RESOURCE_STATES,
         format: DXGI_FORMAT,
         texel: Texel,
         width: u32,
@@ -1179,7 +1184,7 @@ mod copy {
                 d.number = number;
                 d.inset = 0;
                 d.blend = true;
-                return blended(host, list, back, format, width, height, d, place);
+                return blended(host, list, back, back_state, format, width, height, d, place);
             }
             d.blend = false;
             let pitch = (picture.width as u64 * texel.bytes() as u64)
@@ -1203,7 +1208,7 @@ mod copy {
             d.inset = inset;
         }
         if d.blend {
-            return blended(host, list, back, format, width, height, d, place);
+            return blended(host, list, back, back_state, format, width, height, d, place);
         }
         let (slot, footprint) = d.buffer.as_ref()?;
         let buffer = &slot.resource;
@@ -1229,18 +1234,25 @@ mod copy {
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
         };
-        // SAFETY: an open list; the back buffer is a copy destination and
-        // holds the footprint at (x, y); the caller keeps the buffer until
-        // the list has run.
-        unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
+        // SAFETY: an open list; transition back buffer to COPY_DEST only if not
+        // already in it, then copy the panel footprint at (x, y).
+        unsafe {
+            if *back_state != D3D12_RESOURCE_STATE_COPY_DEST {
+                list.ResourceBarrier(&[crate::host::transition(back, *back_state, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                *back_state = D3D12_RESOURCE_STATE_COPY_DEST;
+            }
+            list.CopyTextureRegion(&to, x, y, 0, &from, None);
+        }
         Some(Held(Arc::clone(slot)))
     }
 
     /// The painted picture in `d`, blended over the middle of the output.
+    #[allow(clippy::too_many_arguments)]
     fn blended(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
         back: &ID3D12Resource,
+        back_state: &mut D3D12_RESOURCE_STATES,
         format: DXGI_FORMAT,
         width: u32,
         height: u32,
@@ -1256,7 +1268,7 @@ mod copy {
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
-        super::blend::draw(host, list, back, format, (width, height), &slot.resource, f.RowPitch, at, (f.Width, f.Height))
+        super::blend::draw(host, list, back, back_state, format, (width, height), &slot.resource, f.RowPitch, at, (f.Width, f.Height))
             .then(|| Held(Arc::clone(slot)))
     }
 

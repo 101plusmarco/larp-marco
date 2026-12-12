@@ -1131,24 +1131,118 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     })
 }
 
+/// Maps a legacy `D3D12_RESOURCE_STATES` texture bitmask to its tight
+/// Enhanced Barriers `(D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS)` pair per
+/// the D3D12 Enhanced Barriers specification. Falls back to
+/// `(SYNC_ALL, ACCESS_COMMON)` for `COMMON` (0) or any unrecognized bit.
+fn legacy_state_sync_access(state: u32) -> (u32, u32) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let s = crate::host::texture_state(state);
+    if s == 0 {
+        return (SYNC_ALL, ACCESS_COMMON);
+    }
+    const KNOWN: u32 = 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x400 | 0x800 | 0x1000 | 0x2000 | 0x0100_0000;
+    if s & !KNOWN != 0 {
+        return (SYNC_ALL, ACCESS_COMMON);
+    }
+    let mut sync = 0u32;
+    let mut access = 0u32;
+    if s & 0x4 != 0 {
+        sync |= D3D12_BARRIER_SYNC_RENDER_TARGET.0 as u32;
+        access |= D3D12_BARRIER_ACCESS_RENDER_TARGET.0 as u32;
+    }
+    if s & 0x8 != 0 {
+        sync |= D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32;
+        access |= D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32;
+    }
+    if s & 0x10 != 0 {
+        sync |= D3D12_BARRIER_SYNC_DEPTH_STENCIL.0 as u32;
+        access |= D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0 as u32;
+    }
+    if s & 0x20 != 0 {
+        sync |= D3D12_BARRIER_SYNC_DEPTH_STENCIL.0 as u32;
+        access |= D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0 as u32;
+    }
+    if s & 0x40 != 0 {
+        sync |= D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0 as u32;
+        access |= D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32;
+    }
+    if s & 0x80 != 0 {
+        sync |= D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32;
+        access |= D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32;
+    }
+    if s & 0x400 != 0 {
+        sync |= D3D12_BARRIER_SYNC_COPY.0 as u32;
+        access |= D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32;
+    }
+    if s & 0x800 != 0 {
+        sync |= D3D12_BARRIER_SYNC_COPY.0 as u32;
+        access |= D3D12_BARRIER_ACCESS_COPY_SOURCE.0 as u32;
+    }
+    if s & 0x1000 != 0 {
+        sync |= D3D12_BARRIER_SYNC_RESOLVE.0 as u32;
+        access |= D3D12_BARRIER_ACCESS_RESOLVE_DEST.0 as u32;
+    }
+    if s & 0x2000 != 0 {
+        sync |= D3D12_BARRIER_SYNC_RESOLVE.0 as u32;
+        access |= D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0 as u32;
+    }
+    if s & 0x0100_0000 != 0 {
+        sync |= D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32;
+        access |= D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE.0 as u32;
+    }
+    // ALL_SHADING already covers PIXEL_SHADING and NON_PIXEL_SHADING.
+    if sync & (D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32) != 0 {
+        sync &= !((D3D12_BARRIER_SYNC_PIXEL_SHADING.0 | D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0) as u32);
+    }
+    (sync, access)
+}
+
+/// Batches legacy transitions (`ResourceBarrier`) of title textures into one
+/// enhanced-barrier `Barrier()` call (`title_groups`), deriving tight
+/// sync/access scopes from the legacy `before`/`after` states instead of
+/// forcing `SYNC_ALL`/`ACCESS_COMMON` per texture.
+pub(crate) fn title_transitions(list: &HostList, transitions: &[(usize, u32, u32, u32)]) {
+    if transitions.is_empty() {
+        return;
+    }
+    thread_local! {
+        static RECORDS: std::cell::RefCell<Vec<TextureRecord>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    RECORDS.with(|cell| {
+        let mut records = cell.borrow_mut();
+        records.clear();
+        records.reserve(transitions.len());
+        for &(resource, subresource, before, after) in transitions {
+            let (sync_before, access_before) = legacy_state_sync_access(before);
+            let (sync_after, access_after) = legacy_state_sync_access(after);
+            records.push(TextureRecord {
+                sync: [sync_before, sync_after],
+                access: [access_before, access_after],
+                layout: [state_layout(before), state_layout(after)],
+                resource,
+                sub: [subresource, 0, 0, 0, 0, 0],
+                flags: 0,
+                _pad: 0,
+            });
+        }
+        for chunk in records.chunks(MOST_RECORDS as usize) {
+            let group = Group {
+                kind: GROUP_TEXTURE,
+                count: chunk.len() as u32,
+                records: chunk.as_ptr().cast(),
+            };
+            title_groups(list, 1, std::ptr::from_ref(&group).cast());
+        }
+        records.clear();
+    });
+}
+
 /// A legacy transition of the title's (`ResourceBarrier`) of title texture
 /// `resource` from state `before` to `after`, of one subresource or all
-/// (`u32::MAX`): the texture barrier between the layouts the specification
-/// gives the two states, with every access either holds, recorded as a
-/// title entry is ([`title_groups`]). A title texture is driven by
-/// enhanced barriers alone.
+/// (`u32::MAX`).
 pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
-    let record = TextureRecord {
-        sync: [SYNC_ALL, SYNC_ALL],
-        access: [ACCESS_COMMON, ACCESS_COMMON],
-        layout: [state_layout(before), state_layout(after)],
-        resource,
-        sub: [subresource, 0, 0, 0, 0, 0],
-        flags: 0,
-        _pad: 0,
-    };
-    let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&record).cast() };
-    title_groups(list, 1, std::ptr::from_ref(&group).cast());
+    title_transitions(list, &[(resource, subresource, before, after)]);
 }
 
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
@@ -1837,5 +1931,34 @@ mod tests {
         assert_eq!(r.kept[0].sync, [SYNC_DEPTH_STENCIL, SYNC_ALL]);
         assert_eq!(r.kept[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
         assert_eq!(r.any_access, 1);
+    }
+
+    #[test]
+    fn legacy_state_sync_access_maps_known_texture_states_tightly() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        assert_eq!(legacy_state_sync_access(0), (SYNC_ALL, ACCESS_COMMON));
+        assert_eq!(
+            legacy_state_sync_access(0x4),
+            (D3D12_BARRIER_SYNC_RENDER_TARGET.0 as u32, D3D12_BARRIER_ACCESS_RENDER_TARGET.0 as u32),
+        );
+        assert_eq!(
+            legacy_state_sync_access(0x8),
+            (D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32),
+        );
+        assert_eq!(
+            legacy_state_sync_access(0x40 | 0x80),
+            (
+                (D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0 | D3D12_BARRIER_SYNC_PIXEL_SHADING.0) as u32,
+                D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32,
+            ),
+        );
+        assert_eq!(
+            legacy_state_sync_access(0x400),
+            (D3D12_BARRIER_SYNC_COPY.0 as u32, D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32),
+        );
+        assert_eq!(
+            legacy_state_sync_access(0x800),
+            (D3D12_BARRIER_SYNC_COPY.0 as u32, D3D12_BARRIER_ACCESS_COPY_SOURCE.0 as u32),
+        );
     }
 }

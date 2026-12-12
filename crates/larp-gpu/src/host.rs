@@ -9259,51 +9259,96 @@ impl Host {
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 let mut barriers = Vec::new();
+                // Wave-batch independent mip uploads/copies: accumulate
+                // transitions for ops whose texture states don't conflict with
+                // earlier ops in the current wave, emit ONE ResourceBarrier
+                // call per wave, then issue all CopyTextureRegions in the wave
+                // so the GPU can overlap independent texture copies.
+                enum WaveCopy<'a> {
+                    Upload {
+                        dst: usize,
+                        buffer: &'a ID3D12Resource,
+                        copies: &'a [(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+                    },
+                    Copy {
+                        src: usize,
+                        dst: usize,
+                        subresources: &'a [(u32, u32)],
+                    },
+                }
+                let mut wave_copies: Vec<WaveCopy<'_>> = Vec::with_capacity(ops.len());
+                let mut wave_states: Vec<(usize, D3D12_RESOURCE_STATES)> = Vec::new();
+                let flush_wave = |seen: &mut Vec<Seen>,
+                                  barriers: &mut Vec<D3D12_RESOURCE_BARRIER>,
+                                  wave_copies: &mut Vec<WaveCopy<'_>>,
+                                  wave_states: &mut Vec<(usize, D3D12_RESOURCE_STATES)>| {
+                    if !barriers.is_empty() {
+                        list.ResourceBarrier(barriers);
+                        barriers.clear();
+                    }
+                    for copy in wave_copies.drain(..) {
+                        match copy {
+                            WaveCopy::Upload { dst, buffer, copies } => {
+                                for &(subresource, footprint) in copies {
+                                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&seen[dst].texture),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                                    };
+                                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(buffer),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                                    };
+                                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                }
+                            }
+                            WaveCopy::Copy { src, dst, subresources } => {
+                                for &(source, destination) in subresources {
+                                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&seen[dst].texture),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: destination },
+                                    };
+                                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&seen[src].texture),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: source },
+                                    };
+                                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                }
+                            }
+                        }
+                    }
+                    wave_states.clear();
+                };
                 for op in &ops {
                     match op {
                         Op::Upload { into, buffer, copies } => {
                             buffers.push(buffer.clone());
                             let Some(i) = find(&mut seen, into) else { continue };
+                            if wave_states.iter().any(|&(idx, st)| idx == i && st != D3D12_RESOURCE_STATE_COPY_DEST) {
+                                flush_wave(&mut seen, &mut barriers, &mut wave_copies, &mut wave_states);
+                            }
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
-                            if !barriers.is_empty() {
-                                list.ResourceBarrier(&std::mem::take(&mut barriers));
-                            }
-                            for &(subresource, footprint) in copies {
-                                let to = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&seen[i].texture),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
-                                };
-                                let from = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(buffer),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
-                                };
-                                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                            }
+                            wave_states.push((i, D3D12_RESOURCE_STATE_COPY_DEST));
+                            wave_copies.push(WaveCopy::Upload { dst: i, buffer, copies });
                         }
                         Op::Copy { from, into, subresources } => {
                             let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
                                 continue;
                             };
+                            if wave_states.iter().any(|&(idx, st)| {
+                                (idx == f && st != D3D12_RESOURCE_STATE_COPY_SOURCE)
+                                    || (idx == i && st != D3D12_RESOURCE_STATE_COPY_DEST)
+                            }) {
+                                flush_wave(&mut seen, &mut barriers, &mut wave_copies, &mut wave_states);
+                            }
                             move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
-                            if !barriers.is_empty() {
-                                list.ResourceBarrier(&std::mem::take(&mut barriers));
-                            }
-                            for &(source, destination) in subresources {
-                                let to = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&seen[i].texture),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: destination },
-                                };
-                                let from = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&seen[f].texture),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: source },
-                                };
-                                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                            }
+                            wave_states.push((f, D3D12_RESOURCE_STATE_COPY_SOURCE));
+                            wave_states.push((i, D3D12_RESOURCE_STATE_COPY_DEST));
+                            wave_copies.push(WaveCopy::Copy { src: f, dst: i, subresources });
                         }
                         Op::Shows { handle, hosted } => {
                             let _ = find(&mut seen, hosted);
@@ -9311,6 +9356,7 @@ impl Host {
                         }
                     }
                 }
+                flush_wave(&mut seen, &mut barriers, &mut wave_copies, &mut wave_states);
                 for i in 0..seen.len() {
                     let rest = seen[i].hosted.rest();
                     move_to(&mut seen, i, rest, &mut barriers);
@@ -9747,6 +9793,7 @@ impl Host {
                     if !barriers.is_empty() {
                         list.ResourceBarrier(&barriers);
                     }
+                    let mut hash_bound = false;
                     for (shadow, ranges) in &dirty {
                         let Some((_, before, size)) = shadow.card_sides() else {
                             continue;
@@ -9754,25 +9801,31 @@ impl Host {
                         let Some(before) = before else {
                             continue;
                         };
+                        if !hash_bound {
+                            list.SetComputeRootSignature(&work.root);
+                            list.SetPipelineState(&work.pso);
+                            list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                            hash_bound = true;
+                        }
                         // No twin (it cost the card the copy's size again,
                         // 399 MB in one run): `before` holds a 128-bit hash
                         // of each 64 KiB piece. The pieces just sent up are
                         // hashed again, all of them the first time; the
                         // compare after the lists hashes the declared
                         // pieces and flags those whose hash is another.
-                        list.SetComputeRootSignature(&work.root);
-                        list.SetPipelineState(&work.pso);
                         list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                        let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
+                        let mut runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
                             vec![shadow.card_run(0, usize::MAX)]
                         } else {
-                            ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect()
+                            let mut raw: Vec<crate::shadow::CardSpan> =
+                                ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect();
+                            merge_card_spans(&mut raw);
+                            raw
                         };
                         CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                         CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
-                        for run in runs {
+                        for run in runs.drain(..) {
                             let constants = [run.first, run.skew, size as u32, run.pieces, 0, 0];
                             list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
                             list.Dispatch(run.pieces, 1, 1);
@@ -13257,14 +13310,22 @@ impl HostList {
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
+            let mut pre = [const { std::mem::MaybeUninit::<D3D12_RESOURCE_BARRIER>::uninit() }; 2];
+            let mut pre_n = 0usize;
             if *readable {
-                self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                pre[pre_n].write(transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST));
+                pre_n += 1;
             }
-            // What shaders of this list wrote to the copy before, first.
-            self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                ..Default::default()
-            }]);
+            // Wait only on shader UAV writes to `shadow.buffer` (resource-scoped
+            // UAV barrier, never a global NULL UAV flush across the whole GPU).
+            if !shadow.pieces_buffer() {
+                pre[pre_n].write(uav_barrier_for(&shadow.buffer));
+                pre_n += 1;
+            }
+            if pre_n > 0 {
+                let slice = std::slice::from_raw_parts(pre.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), pre_n);
+                self.list.ResourceBarrier(slice);
+            }
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
             *readable = true;
@@ -16697,6 +16758,7 @@ mod meter_tests {
 /// `back` into `COPY_DEST` only when `overlay_shown` is true, and
 /// `to_present` returns `back` to `PRESENT` from `COPY_DEST` (when the
 /// overlay ran) or directly from `state` (otherwise).
+#[cfg(test)]
 fn present_back_end_transitions(
     state: D3D12_RESOURCE_STATES,
     overlay_shown: bool,
@@ -18177,22 +18239,23 @@ impl Host {
                 })
                 .flatten();
             let overlay_shown = crate::overlay::shown();
-            let (to_overlay, to_present) = present_back_end_transitions(state, overlay_shown);
-            if let Some((before, after)) = to_overlay {
-                debug_assert_eq!(before, state);
-                list.ResourceBarrier(&[transition(&back, before, after)]);
-            }
-            // The layer's panel over the frame, if one shows.
-            let overlay =
-                if overlay_shown { crate::overlay::record(self, list, &back, format, width, height) } else { None };
+            // The layer's panel over the frame, if one shows. `overlay::record`
+            // transitions `state` only when needed (avoiding the 4-barrier
+            // RENDER_TARGET -> COPY_DEST -> RENDER_TARGET -> COPY_DEST -> PRESENT
+            // bounce when F9 overlay is visible on 2-plane/aspect presents).
+            let overlay = if overlay_shown {
+                crate::overlay::record(self, list, &back, &mut state, format, width, height)
+            } else {
+                None
+            };
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
             // Diagnostics: rows for the pass recorder's flash detector.
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
             crate::barriers::record_textures(list, &unread);
-            if let Some((before, after)) = to_present {
-                list.ResourceBarrier(&[transition(&back, before, after)]);
+            if state != D3D12_RESOURCE_STATE_PRESENT {
+                list.ResourceBarrier(&[transition(&back, state, D3D12_RESOURCE_STATE_PRESENT)]);
             }
             crate::cardzones::layer_close(list);
             copy.close();
@@ -19386,6 +19449,31 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
     text
 }
 
+/// Coalesces overlapping or adjacent 64 KiB `CardSpan`s for the same shadow
+/// so `card_before` hashes each dirty 64 KiB piece at most once.
+fn merge_card_spans(spans: &mut Vec<crate::shadow::CardSpan>) {
+    spans.retain(|s| s.pieces > 0);
+    if spans.len() <= 1 {
+        return;
+    }
+    spans.sort_unstable_by_key(|s| (s.first, s.pieces));
+    let mut out = 0usize;
+    for i in 1..spans.len() {
+        let cur_end = spans[out].first.saturating_add(spans[out].pieces);
+        let next = spans[i];
+        if next.first <= cur_end {
+            let next_end = next.first.saturating_add(next.pieces);
+            if next_end > cur_end {
+                spans[out].pieces = next_end - spans[out].first;
+            }
+        } else {
+            out += 1;
+            spans[out] = next;
+        }
+    }
+    spans.truncate(out + 1);
+}
+
 pub(crate) fn transition(
     resource: &ID3D12Resource,
     before: D3D12_RESOURCE_STATES,
@@ -19401,6 +19489,19 @@ pub(crate) fn transition(
                 Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                 StateBefore: before,
                 StateAfter: after,
+            }),
+        },
+    }
+}
+
+pub(crate) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: a borrowed pointer; the barrier never releases it.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
             }),
         },
     }
@@ -21284,5 +21385,21 @@ mod graphics_queue_lock_tests {
             assert!(in_submit());
         }
         assert!(!in_submit());
+    }
+
+    #[test]
+    fn merge_card_spans_coalesces_duplicates_and_overlapping_64k_pieces() {
+        use crate::shadow::CardSpan;
+        let mut spans = vec![
+            CardSpan { from: 0, to: 0, first: 5, pieces: 2, skew: 12 },
+            CardSpan { from: 0, to: 0, first: 5, pieces: 1, skew: 12 },
+            CardSpan { from: 0, to: 0, first: 7, pieces: 3, skew: 12 },
+            CardSpan { from: 0, to: 0, first: 12, pieces: 1, skew: 12 },
+            CardSpan { from: 0, to: 0, first: 2, pieces: 0, skew: 12 },
+        ];
+        super::merge_card_spans(&mut spans);
+        assert_eq!(spans.len(), 2);
+        assert_eq!((spans[0].first, spans[0].pieces, spans[0].skew), (5, 5, 12));
+        assert_eq!((spans[1].first, spans[1].pieces, spans[1].skew), (12, 1, 12));
     }
 }

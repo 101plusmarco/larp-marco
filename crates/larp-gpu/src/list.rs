@@ -1084,9 +1084,13 @@ fn resolve_legacy_barrier<T, H>(
 
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far), or is a transition of a texture:
-/// recorded here as the texture barrier it stands for
-/// (`crate::barriers::title_transition`).
-fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
+/// texture transitions are accumulated into `tex` so the caller submits them
+/// in one batched enhanced-barrier call (`crate::barriers::title_transitions`).
+fn host_barrier(
+    list: &crate::host::HostList,
+    b: &Barrier,
+    tex: &mut Vec<(usize, u32, u32, u32)>,
+) -> Option<Barrier> {
     use windows::core::Interface;
     if b.kind == 0 {
         // A split barrier's first half: its second half transitions.
@@ -1094,9 +1098,9 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
         if b.flags & BEGIN_ONLY != 0 {
             return None;
         }
-        if crate::resource::host_side(b.first).is_some() {
+        if !b.first.is_null() {
             let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
-            crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
+            tex.push((b.first as usize, subresource, before, b.last as u32));
         }
         return None;
     }
@@ -1154,39 +1158,62 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     let _zone = larp_tracy::zone_fine!("list: barrier");
     if let Some(list) = host_list(this)
         && !barriers.is_null()
+        && count > 0
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
-        // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
-            host.push(UAV_BARRIER);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<(Vec<Barrier>, Vec<(usize, u32, u32, u32)>)> =
+                const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
         }
-        if !host.is_empty() {
-            list.noted_barrier();
-            #[cfg(feature = "diagnostics")]
-            crate::barriers::other_barrier(list);
-            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-            const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
-            // SAFETY: the same layout; borrowed resource pointers, never
-            // released through this slice.
-            let host = unsafe {
-                std::slice::from_raw_parts(
-                    host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
-                    host.len(),
-                )
-            };
-            // SAFETY: an open list and live resources.
-            unsafe { list.list.ResourceBarrier(host) };
-        }
+        SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let (host, tex) = &mut *scratch;
+            host.clear();
+            tex.clear();
+            let mut has_buffer_barrier = false;
+            for b in barriers {
+                if let Some(hb) = host_barrier(list, b, tex) {
+                    host.push(hb);
+                }
+                if !has_buffer_barrier
+                    && b.kind != 1
+                    && !b.first.is_null()
+                    && crate::resource::buffer_bytes(b.first).is_some()
+                {
+                    has_buffer_barrier = true;
+                }
+            }
+            if !tex.is_empty() {
+                crate::barriers::title_transitions(list, tex);
+            }
+            // Buffers have host copies, not resources the barrier can name:
+            // a barrier on one waits for every shader write before it.
+            if has_buffer_barrier {
+                host.push(UAV_BARRIER);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+            }
+            if !host.is_empty() {
+                list.noted_barrier();
+                #[cfg(feature = "diagnostics")]
+                crate::barriers::other_barrier(list);
+                use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+                const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
+                // SAFETY: the same layout; borrowed resource pointers, never
+                // released through this slice.
+                let slice = unsafe {
+                    std::slice::from_raw_parts(
+                        host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
+                        host.len(),
+                    )
+                };
+                // SAFETY: an open list and live resources.
+                unsafe { list.list.ResourceBarrier(slice) };
+            }
+            host.clear();
+            tex.clear();
+        });
     }
     0
 }
@@ -1299,7 +1326,6 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            crate::barriers::wait(list, crate::barriers::Wait::CopyBetween);
             list.list.CopyBufferRegion(&to.buffer, into, &through, 0, len);
             list.keep(&through);
         } else {
