@@ -1657,11 +1657,72 @@ fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
 }
 
 /// Draws recorded on the host GPU since the last frame line.
+/// Draws recorded on the host GPU so far, from lists closed so far.
 static DRAWN: AtomicU64 = AtomicU64::new(0);
 
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
     DRAWN.load(Ordering::Relaxed)
+}
+
+/// Per-list draw/dispatch/drop counts on a dedicated cache line so recording
+/// threads never contend on shared global atomics per draw; flushed once on
+/// `HostList::close` and `Drop`.
+#[repr(align(64))]
+pub(crate) struct ListDrawCounts {
+    drawn: AtomicU64,
+    dispatched: AtomicU64,
+    dropped: AtomicU64,
+}
+
+impl ListDrawCounts {
+    pub(crate) const fn new() -> Self {
+        Self {
+            drawn: AtomicU64::new(0),
+            dispatched: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn bump(counter: &AtomicU64) {
+        // Single recording thread per list: plain load+store avoids LOCK XADD.
+        counter.store(counter.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn drew(&self) {
+        Self::bump(&self.drawn);
+    }
+
+    #[inline]
+    pub(crate) fn dispatched(&self) {
+        Self::bump(&self.dispatched);
+    }
+
+    #[inline]
+    pub(crate) fn dropped(&self) {
+        Self::bump(&self.dropped);
+    }
+
+    pub(crate) fn flush(&self) {
+        for (total, local) in [
+            (&DRAWN, &self.drawn),
+            (&DISPATCHED, &self.dispatched),
+            (&DROPPED, &self.dropped),
+        ] {
+            let n = local.swap(0, Ordering::Relaxed);
+            if n != 0 {
+                total.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+impl Drop for ListDrawCounts {
+    fn drop(&mut self) {
+        self.flush();
+    }
 }
 
 /// The draws traced since the last present (diagnostics builds, with
@@ -2178,17 +2239,29 @@ fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shad
     shadow.refresh(list, address, len, Ask::sizeless(Who::RootSrv));
 }
 
-/// Binds host address `gpu` as the root SRV at `param`, or with none the
-/// buffer of zeros (`crate::shadow::zeros`): what a null view reads. False
-/// if there is nothing to bind.
-fn root_srv_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, compute: bool) -> bool {
+/// Binds host address `gpu` as the root view of `kind` (`Arg::Srv` or `Arg::Cbv`)
+/// at `param`, or falls back to the 64 KiB zero buffer (`crate::shadow::zeros`).
+fn root_at(sent: &mut Sent, list: &HostList, kind: Arg, gpu: Option<u64>, param: u32, compute: bool) -> bool {
     let Some(gpu) = gpu.or_else(crate::shadow::zeros) else {
         return false;
     };
     // SAFETY: an open list; the address is in a buffer the list holds, or
     // in the buffer of zeros, which lives as long as the process.
-    unsafe { sent.set(list, compute, param, Arg::Srv, gpu) };
+    unsafe { sent.set(list, compute, param, kind, gpu) };
     true
+}
+
+/// Clamps a vertex or index view size to the bytes available in its host copy
+/// from the view's address.
+#[inline]
+fn backed_view_size(size: u32, left: u64) -> u32 {
+    u32::try_from(left).map_or(size, |left| size.min(left))
+}
+
+/// Index view size backed by `left` bytes, or `None` when `left == 0`.
+#[inline]
+fn index_view_size(size: u32, left: u64) -> Option<u32> {
+    (left != 0).then(|| backed_view_size(size, left))
 }
 
 /// A kind of root argument a bind sends a host list ([`Sent`]).
@@ -3471,13 +3544,22 @@ impl State {
                     whole = false;
                     continue;
                 };
-                shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Vertex, u64::from(v.size)));
+                let size = backed_view_size(v.size, shadow.left(v.address));
+                if size == 0 {
+                    once!("vertex buffer view: left unbound, its host copy has no bytes at the view's address");
+                    whole = false;
+                    continue;
+                }
+                if size < v.size {
+                    once!("vertex buffer view: cut to the bytes its host copy has");
+                }
+                shadow.refresh(list, v.address, u64::from(size), Ask::sized(Who::Vertex, u64::from(size)));
                 *view = D3D12_VERTEX_BUFFER_VIEW {
                     BufferLocation: shadow.gpu(v.address),
-                    SizeInBytes: v.size,
+                    SizeInBytes: size,
                     StrideInBytes: v.stride,
                 };
-                self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
+                self.input_copies.push((false, shadow, v.address, u64::from(size)));
             }
             // SAFETY: an open list; the views name live host buffers.
             unsafe {
@@ -3496,15 +3578,22 @@ impl State {
             let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Index) else {
                 return false;
             };
-            shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Index, u64::from(v.size)));
+            let Some(size) = index_view_size(v.size, shadow.left(v.address)) else {
+                once!("index buffer view: dropped draw, its host copy has no bytes at the view's address");
+                return false;
+            };
+            if size < v.size {
+                once!("index buffer view: cut to the bytes its host copy has");
+            }
+            shadow.refresh(list, v.address, u64::from(size), Ask::sized(Who::Index, u64::from(size)));
             let view = D3D12_INDEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
-                SizeInBytes: v.size,
+                SizeInBytes: size,
                 Format: DXGI_FORMAT(v.format as i32),
             };
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
-            self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
+            self.input_copies.push((true, shadow, v.address, u64::from(size)));
             self.input_index = Some(index_key);
         }
         true
@@ -3792,7 +3881,12 @@ impl State {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
                             Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
-                            None => once!("view heap: a shader picks buffers from one that is not set"),
+                            None => {
+                                once!("view heap: a shader picks buffers from one that is not set");
+                                let Some(gpu) = crate::shadow::heap_table_zeros() else { return false };
+                                // SAFETY: an open list; process-lifetime zero table buffer.
+                                unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
+                            }
                         }
                         continue;
                     }
@@ -3803,15 +3897,21 @@ impl State {
                         match self.view_shifts(list) {
                             // SAFETY: an open list; the list holds the table.
                             Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
-                            None => once!("view heap: a shader reads buffers through one that is not set"),
+                            None => {
+                                once!("view heap: a shader reads buffers through one that is not set");
+                                let Some(gpu) = crate::shadow::heap_table_zeros() else { return false };
+                                // SAFETY: an open list; process-lifetime zero table buffer.
+                                unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
+                            }
                         }
                         continue;
                     }
                     let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
                         once!(slot, "root view: a shader reads one the title did not set");
-                        // A root view left unset is undefined: zeros.
-                        if srv && !root_srv_at(&mut self.sent, list, None, param, compute) {
+                        // A root view left unset (SRV or CBV) is undefined: bind zeros.
+                        let kind = if srv { Arg::Srv } else { Arg::Cbv };
+                        if !root_at(&mut self.sent, list, kind, None, param, compute) {
                             return false;
                         }
                         continue;
@@ -3821,7 +3921,7 @@ impl State {
                         crate::nullviews::clear();
                         // The shader adds the bytes a raw view begins early by.
                         let gpu = self.root_srv(list, address, size, plan.biased(slot));
-                        if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
+                        if !root_at(&mut self.sent, list, Arg::Srv, gpu, param, compute) {
                             return false;
                         }
                         #[cfg(feature = "diagnostics")]
@@ -3834,11 +3934,13 @@ impl State {
                         .upload_view(list, address)
                         .map(|(_, _, gpu, _)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
-                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
-                        continue;
-                    };
-                    // SAFETY: an open list; the address is in live memory.
-                    unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+                    let gpu = block.or_else(|| root_view(list, &mut self.memo, address, size));
+                    if gpu.is_none() {
+                        once!(slot, "root constant buffer view: no host copy backs address; binding zeros");
+                    }
+                    if !root_at(&mut self.sent, list, Arg::Cbv, gpu, param, compute) {
+                        return false;
+                    }
                 }
             }
             for &(slot, param) in &stage.root_uavs {
@@ -4228,6 +4330,9 @@ impl State {
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
         for (n, &index) in slots.iter().enumerate() {
+            if host.buffer_slot_held(index) {
+                continue;
+            }
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
             // look, which may make a copy itself.
@@ -4236,6 +4341,9 @@ impl State {
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
             let handle = heap.handle(index);
             let view = handle.and_then(|handle| host.mirror(index, handle, true));
+            if view.is_none() && host.buffer_slot_held(index) {
+                continue;
+            }
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
                     // Every 64 views while the device lives (a cheap query).
@@ -4503,7 +4611,7 @@ impl State {
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.dropped();
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return;
@@ -4511,7 +4619,7 @@ impl State {
         // The console's structure builder never runs (`crate::bvh`): reached only with its
         // calls not hooked.
         if crate::pipeline::is_builder(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.dropped();
             once!("ray-tracing structure builder: a stage of the console's is dispatched (its calls are not hooked), not run");
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_why_of(
@@ -4525,7 +4633,7 @@ impl State {
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "dispatch: dropped, no host pipeline"
             );
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.dropped();
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -4538,7 +4646,7 @@ impl State {
             return;
         }
         if !self.bind(list, p, true) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.dropped();
             return;
         }
         let asked = [x, y, z];
@@ -4577,7 +4685,7 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        list.draw_counts.dispatched();
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -5394,12 +5502,12 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.drew();
             true
         };
         self.queried(list, ran);
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.dropped();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6802,11 +6910,11 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.drew();
         }
         self.queried(list, ran);
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.dropped();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6988,47 +7096,44 @@ impl State {
             let Some((gpu, to)) = list.scratch(scratch_len) else {
                 return false;
             };
-            // A piece's address is not memory: its system copy is read
-            // (`crate::pieces`).
-            let address = from;
-            let from = crate::pieces::readable(from, vertex_len, crate::pieces::Reader::Rects);
-            // No live piece behind a piece's address: nothing to read.
+            // A piece's address is not memory: resolve its system copy and
+            // piece identity so deferred expansion verifies ownership under the
+            // pieces lock instead of racing against pager release/reuse.
+            let (from, piece) = crate::pieces::readable_piece(from, vertex_len, crate::pieces::Reader::Rects);
             if crate::pieces::holds(from, 1) {
                 once!(slot, "rectangles: vertices at a piece's address with no piece, not drawn");
                 return false;
             }
-            // A piece's system copy lies in the streaming allocator's arena,
-            // whose blocks' pages are decommitted at their release
-            // (`crate::pager`), which nothing orders with the submission
-            // that reads them.
-            let system_copy = from != address;
             let (from, to, stride) = (from as usize, to as usize, stride as usize);
-            let n = rects as usize;
-            list.defer_host_read(from as *const u8, n * 3 * stride, move || {
-                // The vertices are read in place, at submission: no change
-                // of mapping under the read (see
-                // `crate::watch::title_memory_reading`).
-                let _mapped = crate::watch::title_memory_reading(from, n * 3 * stride);
-                // SAFETY: the scratch memory is the list's.
-                let dst = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, n * 6 * stride) };
-                if system_copy {
-                    // A piece's system copy may be gone by now: copied with
-                    // a read that fails instead of faulting. Gone, the
-                    // vertices are zeros: every vertex the same, triangles
-                    // of no area, nothing drawn (but by a vertex shader
-                    // that places vertices by `SV_VertexID`).
-                    let mut src = vec![0u8; n * 3 * stride];
-                    if crate::safecopy::copy_known(from as *const u8, src.as_mut_ptr(), src.len()) {
-                        crate::primitive::expand_rects(&src, dst, stride, &elements);
-                    } else {
+            let len = vertex_len as usize;
+            list.defer_host_read(from as *const u8, len, move || {
+                // Wait for mapping changes before taking the pieces lock.
+                let _mapped = crate::watch::title_memory_reading(from, len);
+                // SAFETY: the scratch memory is owned by the list through submission.
+                let dst = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, len * 2) };
+                if let Some(piece) = piece {
+                    thread_local! {
+                        static SNAPSHOT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+                    }
+                    let copied = SNAPSHOT.with_borrow_mut(|src| {
+                        if src.len() < len {
+                            piece.with_source(from, len, || Some(()))?;
+                            src.resize(len, 0);
+                        }
+                        piece.with_source(from, len, || {
+                            crate::safecopy::copy_known(from as *const u8, src.as_mut_ptr(), len).then_some(())
+                        })?;
+                        crate::primitive::expand_rects(&src[..len], dst, stride, &elements);
+                        Some(())
+                    });
+                    if copied.is_none() {
                         dst.fill(0);
                         crate::pieces::rects_gone();
                     }
                     return;
                 }
-                // SAFETY: the vertices lie in a title buffer (checked when
-                // recorded).
-                let src = unsafe { std::slice::from_raw_parts(from as *const u8, n * 3 * stride) };
+                // SAFETY: the vertices lie in a checked title buffer and its mapping is held.
+                let src = unsafe { std::slice::from_raw_parts(from as *const u8, len) };
                 crate::primitive::expand_rects(src, dst, stride, &elements);
             });
             let view = D3D12_VERTEX_BUFFER_VIEW {
@@ -7099,11 +7204,11 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.drew();
         }
         self.queried(list, ran);
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.dropped();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -7341,9 +7446,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.dispatched();
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.drew();
         }
         true
     }

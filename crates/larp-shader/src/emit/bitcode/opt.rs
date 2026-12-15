@@ -2070,6 +2070,37 @@ impl Module {
         } else {
             Vec::new()
         };
+        // Track uniform (bit 0) vs non-uniform (bit 1) heap-index uses so FOLD and REUSE
+        // never collapse two SSA values that feed conflicting `createHandleFromHeap` kinds.
+        let mut index_kinds: Vec<u8> = if passes & (FOLD | REUSE) != 0 {
+            let mut kinds = vec![0u8; self.insts.len()];
+            if let Some(heap_fn) = self.funcs.iter().position(|f| f.name == "dx.op.createHandleFromHeap") {
+                let heap_fn = heap_fn as u32;
+                for blk in &self.blocks {
+                    for &u in &blk.body {
+                        if let Op::Call(f, args) = &self.insts[u as usize].op
+                            && *f == heap_fn
+                            && let (Some(V::Inst(idx)), Some(&nu)) = (args.get(1), args.get(3))
+                        {
+                            let bit = if self.int_k(nu).is_some_and(|(_, v)| v != 0) { 2 } else { 1 };
+                            kinds[*idx as usize] |= bit;
+                        }
+                    }
+                }
+            }
+            kinds
+        } else {
+            Vec::new()
+        };
+        let kinds_apart = |kinds: &[u8], a: u32, b: V| -> bool {
+            let ka = kinds.get(a as usize).copied().unwrap_or(0);
+            if ka == 0 {
+                return false;
+            }
+            let V::Inst(bi) = b else { return false };
+            let kb = kinds.get(bi as usize).copied().unwrap_or(0);
+            kb != 0 && ka != kb
+        };
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -2100,6 +2131,12 @@ impl Module {
                             }
                         }
                         if let (true, Some(v)) = (same, one) {
+                            if kinds_apart(&index_kinds, p, v) {
+                                continue;
+                            }
+                            if let V::Inst(i) = v {
+                                index_kinds[i as usize] |= index_kinds[p as usize];
+                            }
                             repl[p as usize] = Some(v);
                             again = true;
                             changed = true;
@@ -2195,10 +2232,14 @@ impl Module {
                     // that of another.
                     key.push((ty.0 as usize, V::Global(u32::MAX)));
                     match joins.get(&key) {
-                        Some(&first) => {
+                        Some(&first) if !kinds_apart(&index_kinds, p, first) => {
+                            if let V::Inst(fi) = first {
+                                index_kinds[fi as usize] |= index_kinds[p as usize];
+                            }
                             repl[p as usize] = Some(first);
                             changed = true;
                         }
+                        Some(_) => {}
                         None => {
                             joins.insert(key, V::Inst(p));
                         }
@@ -2256,11 +2297,15 @@ impl Module {
                         continue;
                     }
                     match known.get_or_insert(&self.insts, &self.types, i) {
-                        Lookup::Hit(first) => {
+                        Lookup::Hit(first) if !kinds_apart(&index_kinds, i, first) => {
+                            if let V::Inst(fi) = first {
+                                index_kinds[fi as usize] |= index_kinds[i as usize];
+                            }
                             repl[i as usize] = Some(first);
                             changed = true;
                             continue;
                         }
+                        Lookup::Hit(_) => {}
                         Lookup::Inserted(hash) => known_undo.push((hash, i)),
                         Lookup::Unkeyable => {}
                     }

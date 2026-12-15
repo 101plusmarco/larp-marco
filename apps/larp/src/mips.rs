@@ -63,7 +63,7 @@
 //! bits 0-2, one more when the class key is 0x10000000 or above); a count of
 //! `k` levels starts at entry `E - k`. Branch labels are the title's addresses.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 

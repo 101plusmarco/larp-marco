@@ -1782,48 +1782,56 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
-    let gone: Vec<Arc<Shadow>> = {
-        // Held from the look to the removal: `loose` hands a copy out
-        // under the same lock, so none is handed out in between.
-        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-        if map.is_empty() {
-            return;
+    const IDLE_SHADOW_BATCH_BYTES: usize = 16 * 1024 * 1024;
+    // Skip memory queries when idle map is empty, and run OS/DXGI memory queries
+    // strictly outside `LOOSE` so no recording thread waits on them.
+    if LOOSE.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        if let Ok(mut carded) = CARDED.try_lock() {
+            carded.retain(|weak| weak.strong_count() > 0);
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        // With the card's memory at its target, a window whose copy is in
-        // it goes after the shortest wait, whatever the PC's memory says.
-        let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
-        let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
-        let idle: Vec<(u64, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                // A window of memory the GPU owns holds its bytes alone:
-                // kept.
-                let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
-                !s.owned
-                    && Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-            })
-            .map(|(key, _)| *key)
-            .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        return;
+    }
+    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
+    let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
+    let gone: Vec<Arc<Shadow>> = {
+        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        map.extract_if(.., |_, s| {
+            let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
+            !s.owned
+                && Arc::strong_count(s) == 1
+                && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
+                && crate::host::references(&s.buffer) == 1
+        })
+        .map(|(_, s)| s)
+        .collect()
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
         crate::host::trail(|| {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
         });
+        LET_GO[0].fetch_add(went as u64, Ordering::Relaxed);
+        LET_GO[1].fetch_add(bytes, Ordering::Relaxed);
+        // Batch into ~16 MiB chunks so the reaper receives compact batches instead
+        // of one heap-boxed entry per shadow window.
+        let mut batch = Vec::new();
+        let mut batch_bytes = 0usize;
+        for shadow in gone {
+            let len = usize::try_from(shadow.len).unwrap_or(usize::MAX);
+            if !batch.is_empty() && batch_bytes.saturating_add(len) > IDLE_SHADOW_BATCH_BYTES {
+                crate::host::retire_release(batch_bytes, std::mem::take(&mut batch));
+                batch_bytes = 0;
+            }
+            batch_bytes = batch_bytes.saturating_add(len);
+            batch.push(shadow);
+        }
+        if !batch.is_empty() {
+            crate::host::retire_release(batch_bytes, batch);
+        }
     }
-    for shadow in gone {
-        LET_GO[0].fetch_add(1, Ordering::Relaxed);
-        LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
-        // Hand off release-only Shadow drop to bounded larp-reaper once
-        // in-flight submissions complete (never blocks the submit thread).
-        crate::host::retire_release(shadow.len as usize, shadow);
-    }
-    // Periodically reap dropped Weak<Shadow> entries from CARDED even when
-    // card_dirty takes its lock-free O(1) fast path.
+    // Always prune dropped Weak<Shadow> entries from CARDED even when no loose
+    // windows were evicted this sweep.
     if let Ok(mut carded) = CARDED.try_lock() {
         carded.retain(|weak| weak.strong_count() > 0);
     }
@@ -4477,22 +4485,62 @@ pub(crate) fn in_null_page(address: u64) -> bool {
     address < NULL_PAGE
 }
 
-/// A buffer of zeros of 64 KiB, made once, that nothing writes: what a
-/// root view at a null address reads ([`NULL_PAGE`]). Its GPU address,
-/// or `None` if it could not be made.
+/// Initializes `cell` on first success; if `make()` fails (e.g. under transient
+/// VRAM pressure), remembers `frame` so retries wait until a later frame instead
+/// of permanently caching `None` or thrashing every draw of the same frame.
+pub(crate) fn kept_once<'a, T>(
+    cell: &'a std::sync::OnceLock<T>,
+    failed: &AtomicU64,
+    frame: u64,
+    make: impl FnOnce() -> Option<T>,
+) -> Option<&'a T> {
+    if let Some(v) = cell.get() {
+        return Some(v);
+    }
+    let stamp = frame.saturating_add(1);
+    if failed.load(Ordering::Relaxed) == stamp {
+        return None;
+    }
+    match make() {
+        Some(v) => Some(cell.get_or_init(|| v)),
+        None => {
+            failed.store(stamp, Ordering::Relaxed);
+            None
+        }
+    }
+}
+
+/// Allocates a zeroed buffer of `bytes` in `pool` and returns `(buffer, gpu)`.
+fn make_zeros(pool: crate::hostmem::Pool, bytes: u64, label: &'static str) -> Option<(ID3D12Resource, u64)> {
+    let (buffer, _) = host()?.shared_buffer(pool, bytes)?;
+    crate::host::name(&buffer, || label.into());
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    Some((buffer, gpu))
+}
+
+/// A buffer of zeros of 64 KiB, made on first success (retrying on a later
+/// frame after transient allocation failure): what an unset/null root CBV or
+/// SRV reads.
 pub(crate) fn zeros() -> Option<u64> {
-    static ZEROS: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
-    ZEROS
-        .get_or_init(|| {
-            // A committed resource starts zeroed.
-            let (buffer, _) = host()?.shared_buffer(crate::hostmem::Pool::Copies, NULL_PAGE)?;
-            crate::host::name(&buffer, || "zeros for views at a null address".into());
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            Some((buffer, gpu))
-        })
-        .as_ref()
-        .map(|z| z.1)
+    static ZEROS: std::sync::OnceLock<(ID3D12Resource, u64)> = std::sync::OnceLock::new();
+    static FAILED: AtomicU64 = AtomicU64::new(0);
+    kept_once(&ZEROS, &FAILED, crate::frame::current(), || {
+        make_zeros(crate::hostmem::Pool::Copies, NULL_PAGE, "zeros for views at a null address")
+    })
+    .map(|z| z.1)
+}
+
+/// A zeroed buffer sized for the stride/shift heap tables (`SLOT_STRIDES_COUNT * 4`),
+/// bound when a shader reads a heap table while no view heap is bound.
+pub(crate) fn heap_table_zeros() -> Option<u64> {
+    static ZEROS: std::sync::OnceLock<(ID3D12Resource, u64)> = std::sync::OnceLock::new();
+    static FAILED: AtomicU64 = AtomicU64::new(0);
+    let bytes = u64::from(larp_shader::emit::SLOT_STRIDES_COUNT) * 4;
+    kept_once(&ZEROS, &FAILED, crate::frame::current(), || {
+        make_zeros(crate::hostmem::Pool::Bind, bytes, "zeros for unset heap stride/shift table")
+    })
+    .map(|z| z.1)
 }
 
 /// Diagnostics: asks in the first 64 KiB outside any buffer, by where in

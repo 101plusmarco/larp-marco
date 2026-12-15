@@ -53,10 +53,13 @@ const FACTORY: Guid = Guid::new(
 );
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)`: the source ends early.
 const END_OF_FILE: HRESULT = 0x8007_0026_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)`: a bad compressed stream.
 const INVALID_DATA: HRESULT = 0x8007_000D_u32 as i32;
+/// Reported when running or landing a request panics on a worker thread.
+const WORKER_PANICKED: HRESULT = E_FAIL;
 
 type Out = *mut *mut c_void;
 
@@ -688,41 +691,90 @@ fn work(scheduler: &'static Scheduler) {
     }
     let mut lanes = scheduler.lock();
     loop {
-        let Some(mut job) = lanes.start() else {
+        let Some(job) = lanes.start() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
         drop(lanes);
-        stats::started(job.queued);
-        let result = execute(&job.request, job.into.as_ref());
-        // Release source staging budget before synchronous mip landing so another
-        // queued read can enter staging without waiting on GPU upload scheduling.
-        if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
-            let mut lanes = scheduler.lock();
-            lanes.release_staging(&mut job);
-            if std::mem::take(&mut lanes.starved) {
-                scheduler.work.notify_all();
-            }
+        lanes = run_job(scheduler, job, execute, larp_gpu::mips::landed);
+    }
+}
+
+/// Runs one started job to its finish, catching panics in `execute` or `landed`
+/// so a bug fails the request with [`WORKER_PANICKED`] instead of killing the
+/// worker and leaving staging held / status unwritten / `close_lane` deadlocked.
+fn run_job<'a>(
+    scheduler: &'a Scheduler,
+    mut job: Job,
+    execute: fn(&Request, Option<&Destination>) -> Result<Served, HRESULT>,
+    landed: fn(Destination, bool),
+) -> MutexGuard<'a, Lanes> {
+    stats::started(job.queued);
+    let mut result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        execute(&job.request, job.into.as_ref())
+    })) {
+        Ok(res) => res,
+        Err(payload) => {
+            tracing::error!(
+                lane = job.lane,
+                seq = job.seq,
+                options = format_args!("{:#x}", job.request.options),
+                offset = job.request.offset,
+                source_size = job.request.source_size,
+                destination_size = job.request.destination_size,
+                intermediate_size = job.request.intermediate_size,
+                tag = job.request.tag,
+                name = text(job.request.name),
+                panic = panic_text(&*payload),
+                hr = format_args!("{:#010x}", WORKER_PANICKED as u32),
+                "dstorage: request panicked; failing it and keeping the worker"
+            );
+            Err(WORKER_PANICKED)
         }
-        // A read into a mip handle's transient buffer: its bytes are in
-        // (or failed), and the buffer it completes is detiled and its copy
-        // queued here, before the status entry after it is written
-        // (`Lanes::finish`): a view the title writes after the status never
-        // names a level whose copy is not queued. Its hold on the buffer's
-        // memory goes with it.
-        if let Some(into) = job.into.take() {
-            larp_gpu::mips::landed(into, result.is_ok());
-        }
-        stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
-        // Release the file handle before taking the scheduler lock and before
-        // `Lanes::finish` publishes status completion.
-        job.request.release_file();
-        lanes = scheduler.lock();
-        lanes.finish(&job, result.map(drop));
+    };
+    if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
+        let mut lanes = scheduler.lock();
+        lanes.release_staging(&mut job);
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
         }
-        scheduler.finished.notify_all();
+    }
+    if let Some(into) = job.into.take() {
+        let ok = result.is_ok();
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| landed(into, ok))) {
+            tracing::error!(
+                lane = job.lane,
+                seq = job.seq,
+                ok,
+                destination_size = job.request.destination_size,
+                name = text(job.request.name),
+                panic = panic_text(&*payload),
+                hr = format_args!("{:#010x}", WORKER_PANICKED as u32),
+                "dstorage: landing a read panicked; failing the request and keeping the worker"
+            );
+            if result.is_ok() {
+                result = Err(WORKER_PANICKED);
+            }
+        }
+    }
+    stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+    job.request.release_file();
+    let mut lanes = scheduler.lock();
+    lanes.finish(&job, result.map(drop));
+    if std::mem::take(&mut lanes.starved) {
+        scheduler.work.notify_all();
+    }
+    scheduler.finished.notify_all();
+    lanes
+}
+
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown".to_owned()
     }
 }
 
@@ -2029,6 +2081,59 @@ mod queue_tests {
         assert_eq!(unsafe { &*array }.refs.load(Ordering::Acquire), 1);
         release(queue);
         release(array);
+    }
+
+    #[test]
+    fn panicking_execute_or_landing_fails_request_and_frees_lane() {
+        fn panic_exec(_: &Request, _: Option<&Destination>) -> Result<Served, HRESULT> {
+            panic!("injected execute panic");
+        }
+        fn ok_exec(_: &Request, _: Option<&Destination>) -> Result<Served, HRESULT> {
+            Ok(Served::Plain)
+        }
+        fn panic_land(_: Destination, _: bool) {
+            panic!("injected landed panic");
+        }
+        fn ok_land(_: Destination, _: bool) {}
+
+        let start = |into: Option<Destination>| {
+            let array = status_array_for_test(1);
+            let mut lanes = test_lanes(32 << 20);
+            lanes.lanes.insert(1, Lane::new(0, 8));
+            lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(Command::Read(QueuedRequest::new(test_req(16, 0)), into));
+            lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(test_status(array, 0));
+            lanes.submit(1);
+            let scheduler = Scheduler {
+                lanes: Mutex::new(lanes),
+                work: Condvar::new(),
+                finished: Condvar::new(),
+                workers_started: AtomicUsize::new(1),
+            };
+            let job = scheduler.lock().start().expect("started read");
+            (scheduler, job, array)
+        };
+        let check = |s: &Scheduler, a: Array, hr: HRESULT| {
+            let l = s.lock();
+            assert_eq!(l.staged, 0);
+            assert!(l.lanes[&1].running.is_empty());
+            assert!(l.lanes[&1].statuses.is_empty());
+            assert_eq!(status_result(a, 0), hr);
+        };
+
+        let (s, job, a) = start(None);
+        drop(run_job(&s, job, panic_exec, ok_land));
+        check(&s, a, WORKER_PANICKED);
+        release(a);
+
+        let (s, job, a) = start(Some(Destination::Title));
+        drop(run_job(&s, job, ok_exec, panic_land));
+        check(&s, a, WORKER_PANICKED);
+        release(a);
+
+        let (s, job, a) = start(Some(Destination::Title));
+        drop(run_job(&s, job, ok_exec, ok_land));
+        check(&s, a, S_OK);
+        release(a);
     }
 
     include!("dstorage/submit_bench.rs");

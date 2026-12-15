@@ -225,6 +225,12 @@ pub(crate) fn mirror_now(handle: u64) {
 /// the next view made on any thread.
 pub fn view_slot_freeing(handle: u64) {
     crate::texevents::slot_freed(handle);
+    if crate::slotfree::active()
+        && let Some((heap, index)) = shader_slot(handle)
+        && let Some(Some(host)) = heap.host.get()
+    {
+        host.buffer_slot_freeing(index);
+    }
 }
 
 /// The title gave the view slot at `handle` back to its pool of single
@@ -259,9 +265,11 @@ pub fn view_slot_freed(handle: u64) {
 pub(crate) fn view_slot_returning(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
-        && host.keeps(index)
     {
-        mirror_now(handle);
+        host.buffer_slot_returning(index);
+        if host.keeps(index) {
+            mirror_now(handle);
+        }
     }
 }
 
@@ -517,6 +525,9 @@ struct Views {
     /// ([`Views::entry`]). A placed view that no longer fits in a record
     /// becomes one of these, and nothing else ever frees it.
     ownerless: std::collections::VecDeque<(u32, u32)>,
+    /// One bit per entry: set when an ownerless entry is requested again so
+    /// CLOCK eviction gives it a second chance before recycling.
+    asked_again: Vec<u64>,
     /// How many shapes of views of placed memory there are
     /// ([`SHAPE_PAGES`]; the number of each: [`SHAPE_INDEX`]).
     shapes: usize,
@@ -528,6 +539,7 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
     ownerless: std::collections::VecDeque::new(),
+    asked_again: Vec::new(),
     shapes: 0,
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
@@ -898,20 +910,44 @@ impl Views {
     }
 
     /// [`entry`](Self::entry), keeping at most `cap` entries of views
-    /// without a resource (0: all).
+    /// without a resource (0: all), using second-chance (CLOCK) eviction so
+    /// re-requested active views stay resident.
     fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
         let ownerless = view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
         let fresh = !self.index.contains_key(&view);
         let words = self.entry_made(view);
-        if ownerless && fresh {
-            self.ownerless.push_back((words[0], words[1]));
-            while cap != 0 && self.ownerless.len() > cap {
-                tell_once(1, || format!("views' table: entries without a resource reached their cap ({cap})"));
-                let (i, generation) = self.ownerless.pop_front().expect("longer than cap");
-                self.free_ownerless(i, generation);
-            }
-            FILL[1].store(self.ownerless.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        if !ownerless {
+            return words;
         }
+        let i = words[0] as usize;
+        let bit = 1u64 << (i & 63);
+        if !fresh {
+            if cap != 0 {
+                let word = i >> 6;
+                if self.asked_again.len() <= word {
+                    self.asked_again.resize(word + 1, 0);
+                }
+                self.asked_again[word] |= bit;
+            }
+            return words;
+        }
+        if let Some(word) = self.asked_again.get_mut(i >> 6) {
+            *word &= !bit;
+        }
+        while cap != 0 && self.ownerless.len() >= cap {
+            tell_once(1, || format!("views' table: entries without a resource reached their cap ({cap})"));
+            let (evict_i, generation) = self.ownerless.pop_front().expect("as long as cap");
+            let (word, bit) = ((evict_i as usize) >> 6, 1u64 << (evict_i & 63));
+            let current = self.list.get(evict_i as usize).is_some_and(|&(_, g)| g == generation);
+            if current && self.asked_again.get(word).is_some_and(|bits| bits & bit != 0) {
+                self.asked_again[word] &= !bit;
+                self.ownerless.push_back((evict_i, generation));
+            } else {
+                self.free_ownerless(evict_i, generation);
+            }
+        }
+        self.ownerless.push_back((words[0], words[1]));
+        FILL[1].store(self.ownerless.len() as u64, std::sync::atomic::Ordering::Relaxed);
         words
     }
 
@@ -1456,6 +1492,7 @@ pub(crate) fn forget(resource: usize) {
     // Under the views' lock, after the generation is changed: a record read
     // after a count names no view this release ended at or before it.
     let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut staged = Vec::new();
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
@@ -1476,8 +1513,15 @@ pub(crate) fn forget(resource: usize) {
         ended.push_back((ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, i));
         // Under the lock: a staged view made of the entry after this asks
         // for its generation and finds the new one.
-        stage::forgot(i, generation);
+        if stage::forgot(i, generation) {
+            staged.push((i, generation));
+        }
     }
+    // `take_kept` may hold `e.kept` while locking `VIEWS` in `view_at`, so
+    // entry retirement must run after dropping `ENDED` and `VIEWS`.
+    drop(ended);
+    drop(views);
+    stage::retire_released(&staged);
 }
 
 /// Whether table entry `i` still has generation `generation` (no `View` clone,

@@ -3259,3 +3259,60 @@ fn upgrade_raw_alignments_and_coalesce_raw_stores() {
     assert_eq!(store_calls, vec![(Some(15), Some(16))], "4 adjacent scalar stores must coalesce into mask=15, align=16");
     m.write();
 }
+
+#[test]
+fn fold_keeps_equal_heap_index_phis_apart_by_kind() {
+    let run = |flags: [bool; 2]| -> (V, V, V) {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let i1t = k.m.int(1);
+        let i8t = k.m.int(8);
+        let ptr_i8 = k.m.ptr(i8t);
+        let handle_ty = k.m.named_struct("dx.types.Handle", vec![ptr_i8]);
+        let heap_ty = k.m.func_ty(handle_ty, vec![i32t, i32t, i1t, i1t]);
+        let heap = k.m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+        let (op_heap, yes, no) = (k.m.i32(218), k.m.bool(true), k.m.bool(false));
+        let (one, two) = (k.m.i32(1), k.m.i32(2));
+        let x = k.m.call(k.b, k.reads, vec![one, one]);
+        let y = k.m.call(k.b, k.reads, vec![two, two]);
+        let cond = k.m.cmp(k.b, pred::IULT, x, y);
+        let (then, other, join) = (k.m.new_block(), k.m.new_block(), k.m.new_block());
+        k.m.terminate(k.b, Term::CondBr(cond, then, other));
+        k.m.terminate(then, Term::Br(join));
+        k.m.terminate(other, Term::Br(join));
+
+        let first = k.m.phi(join, i32t);
+        k.m.set_phi(first, vec![(x, then), (x, other)]);
+        let second = k.m.phi(join, i32t);
+        k.m.set_phi(second, vec![(x, then), (x, other)]);
+
+        let flag = |non_uniform| if non_uniform { yes } else { no };
+        let first_h = k.m.call(join, heap, vec![op_heap, first, no, flag(flags[0])]);
+        let second_h = k.m.call(join, heap, vec![op_heap, second, no, flag(flags[1])]);
+        let void_ty = k.m.void();
+        let sink_ty = k.m.func_ty(void_ty, vec![handle_ty, i32t]);
+        let sink = k.m.function("dx.op.useHandle", sink_ty, Some(Attr::NoUnwind), false);
+        k.m.call(join, sink, vec![first_h, one]);
+        k.m.call(join, sink, vec![second_h, two]);
+        k.m.terminate(join, Term::Ret);
+        k.m.optimise(FOLD);
+
+        let index = |m: &Module, handle: V| {
+            let V::Inst(i) = handle else { panic!() };
+            let Op::Call(_, args) = &m.insts[i as usize].op else { panic!() };
+            args[1]
+        };
+        (index(&k.m, first_h), index(&k.m, second_h), x)
+    };
+
+    for flags in [[false, true], [true, false]] {
+        let (a, b, x) = run(flags);
+        assert_ne!(a, b, "flags {flags:?}");
+        assert_ne!(a == x, b == x, "exactly one mixed-kind phi should fold: {flags:?}");
+    }
+    for flags in [[false, false], [true, true]] {
+        let (a, b, x) = run(flags);
+        assert_eq!(a, b, "flags {flags:?}");
+        assert_eq!(a, x, "same-kind phis should fold to their common input: {flags:?}");
+    }
+}

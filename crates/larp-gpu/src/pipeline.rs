@@ -145,7 +145,9 @@ impl Shader {
             &self.translated,
             || {
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false);
+                let mut done = catch_translation(self.stage, &self.hash, false, || {
+                    translate(&self.container, false)
+                });
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -287,7 +289,9 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true);
+                let done = catch_translation(self.stage, &self.hash, true, || {
+                    translate(&self.container, true)
+                });
                 drop(zone);
                 match done {
                     Ok(t) => {
@@ -404,6 +408,21 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
     let native = programs.iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
     let host = crate::shader_replace::without_translation(hash, stage, native)?;
     Some(native_half(host, programs))
+}
+
+fn catch_translation<T>(
+    stage: &str,
+    hash: &str,
+    quad_masked: bool,
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::error!(stage, hash, quad_masked, "shader: translation panicked");
+            Err("shader translation panicked".to_owned())
+        }
+    }
 }
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant

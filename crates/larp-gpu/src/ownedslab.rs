@@ -114,15 +114,20 @@ struct Slabs<H> {
     now: Option<Now<H>>,
 }
 
+/// Result of attempting to bump-allocate from the current slab under `SLABS`.
+enum TryPlace<H> {
+    /// Placed into the current slab without needing a new heap.
+    Placed(H, u64, Placed),
+    /// Current slab full (or absent): caller should drop `gone` outside the lock,
+    /// then create a fresh heap outside the lock if `may_grow` is true.
+    NeedNew { gone: Option<H>, may_grow: bool },
+}
+
 impl<H: Clone> Slabs<H> {
-    /// A heap and an offset in it, never placed before, for a buffer of
-    /// `size` bytes, made by `make` if the last does not hold it; `None`
-    /// for a copy to commit on its own.
-    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
-        if size == 0 || size > LARGEST {
-            return None;
-        }
-        let bytes = size.next_multiple_of(ALIGN);
+    /// Fast path under `SLABS`: bump-allocate from `self.now` if it fits;
+    /// otherwise hand back any exhausted `self.now` heap so the caller drops it
+    /// and (if allowed) invokes `make()` outside the lock.
+    fn try_place(&mut self, bytes: u64) -> TryPlace<H> {
         let counts = self.counts;
         if let Some(n) = self.now.as_mut()
             && let Some((at, end)) = fit(n.next, bytes)
@@ -133,17 +138,39 @@ impl<H: Clone> Slabs<H> {
                 book: n.book.clone(),
                 bytes,
             };
-            return Some((n.heap.clone(), at, placed));
+            return TryPlace::Placed(n.heap.clone(), at, placed);
         }
-        // The last heap is let go here: the copies in it hold it.
-        self.now = None;
+        let gone = self.now.take().map(|n| n.heap);
+        let can_grow = may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes);
+        TryPlace::NeedNew { gone, may_grow: can_grow }
+    }
+
+    /// Second phase under `SLABS` after `make()` created `heap` outside the lock.
+    /// Re-checks `self.now` (in case a concurrent thread installed a fresh heap)
+    /// and `may_grow`; any unused/displaced heap is returned in `discard` for the
+    /// caller to drop after unlocking.
+    fn install_and_place(&mut self, bytes: u64, heap: H) -> (Option<(H, u64, Placed)>, Option<H>) {
+        let counts = self.counts;
+        if let Some(n) = self.now.as_mut()
+            && let Some((at, end)) = fit(n.next, bytes)
+        {
+            n.next = end;
+            counts.live.fetch_add(bytes, Relaxed);
+            let placed = Placed {
+                book: n.book.clone(),
+                bytes,
+            };
+            return (Some((n.heap.clone(), at, placed)), Some(heap));
+        }
         if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
-            return None;
+            return (None, Some(heap));
         }
-        let heap = make()?;
+        let Some((at, end)) = fit(0, bytes) else {
+            return (None, Some(heap));
+        };
+        let displaced = self.now.take().map(|n| n.heap);
         counts.kept.fetch_add(HEAP, Relaxed);
         let book = Arc::new(Book { counts });
-        let (at, end) = fit(0, bytes)?;
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
             book: book.clone(),
@@ -154,7 +181,38 @@ impl<H: Clone> Slabs<H> {
             next: end,
             book,
         });
-        Some((heap, at, placed))
+        (Some((heap, at, placed)), displaced)
+    }
+
+    /// Places a copy of `size` bytes, executing `make` and dropping any
+    /// displaced/unused heap strictly outside `lock`.
+    fn place_unlocked(
+        lock: &Mutex<Self>,
+        size: u64,
+        make: impl FnOnce() -> Option<H>,
+    ) -> Option<(H, u64, Placed)> {
+        if size == 0 || size > LARGEST {
+            return None;
+        }
+        let bytes = size.next_multiple_of(ALIGN);
+        let (gone, can_grow) = match lock.lock().unwrap_or_else(|e| e.into_inner()).try_place(bytes) {
+            TryPlace::Placed(h, at, p) => return Some((h, at, p)),
+            TryPlace::NeedNew { gone, may_grow } => (gone, may_grow),
+        };
+        // Drop exhausted heap outside the lock (may be the last reference).
+        drop(gone);
+        if !can_grow {
+            return None;
+        }
+        // Create the new 16 MiB D3D12 heap outside the lock.
+        let heap = make()?;
+        let (result, discard) = lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .install_and_place(bytes, heap);
+        // Drop any unused or displaced heap outside the lock.
+        drop(discard);
+        result
     }
 }
 
@@ -167,10 +225,7 @@ static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
 /// `size` bytes, and the place to keep with the copy; `None` for a copy to
 /// commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    SLABS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .place(size, make)
+    Slabs::place_unlocked(&SLABS, size, make)
 }
 
 fn make() -> Option<ID3D12Heap> {
@@ -236,23 +291,52 @@ mod tests {
     #[test]
     fn copies_and_heaps_are_counted_until_let_go() {
         let c = counts();
-        let mut slabs = Slabs::<u32> {
+        let slabs = Mutex::new(Slabs::<u32> {
             counts: c,
             now: None,
-        };
-        let a = slabs.place(1, || Some(1)).unwrap();
-        let b = slabs.place(ALIGN + 1, || unreachable!()).unwrap();
+        });
+        let a = Slabs::place_unlocked(&slabs, 1, || Some(1)).unwrap();
+        let b = Slabs::place_unlocked(&slabs, ALIGN + 1, || unreachable!()).unwrap();
         assert_eq!((a.0, a.1, b.0, b.1), (1, 0, 1, ALIGN));
         assert_eq!(
             (c.live.load(Relaxed), c.kept.load(Relaxed)),
             (3 * ALIGN, HEAP)
         );
-        assert!(slabs.place(LARGEST + 1, || unreachable!()).is_none());
+        assert!(Slabs::place_unlocked(&slabs, LARGEST + 1, || unreachable!()).is_none());
         drop((a, b));
         assert_eq!(c.live.load(Relaxed), 0);
         // The heap placed in now is still kept.
         assert_eq!(c.kept.load(Relaxed), HEAP);
-        slabs.now = None;
+        slabs.lock().unwrap().now = None;
+        assert_eq!(c.kept.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn heap_creation_and_drop_run_outside_slabs_lock() {
+        #[derive(Clone)]
+        struct GuardedDrop<'a>(&'a Mutex<Slabs<Self>>);
+        impl Drop for GuardedDrop<'_> {
+            fn drop(&mut self) {
+                assert!(self.0.try_lock().is_ok(), "heap dropped while SLABS mutex was held");
+            }
+        }
+        let c = counts();
+        let slabs: &'static Mutex<Slabs<GuardedDrop<'static>>> =
+            Box::leak(Box::new(Mutex::new(Slabs { counts: c, now: None })));
+        let mut live = Vec::new();
+        // Fill first slab and trigger rollover to second slab; verify neither make nor drop holds lock.
+        for _ in 0..((HEAP / LARGEST) + 1) {
+            let placed = Slabs::place_unlocked(slabs, LARGEST, || {
+                assert!(slabs.try_lock().is_ok(), "make() called while SLABS mutex was held");
+                Some(GuardedDrop(slabs))
+            })
+            .expect("slab placement succeeds");
+            live.push(placed);
+        }
+        drop(live);
+        // Clear `now` outside lock so its drop also passes the assertion.
+        let last = slabs.lock().unwrap().now.take();
+        drop(last);
         assert_eq!(c.kept.load(Relaxed), 0);
     }
 
@@ -263,16 +347,16 @@ mod tests {
     /// and the bytes of copies alive and of heaps kept at the end.
     fn churn(life: impl Fn(u32) -> Option<u32>) -> (u32, u32, u64, u64) {
         let c = counts();
-        let mut slabs = Slabs::<u32> {
+        let slabs = Mutex::new(Slabs::<u32> {
             counts: c,
             now: None,
-        };
+        });
         let mut alive: std::collections::BTreeMap<u32, Vec<Placed>> = Default::default();
         let mut forever = Vec::new();
         let (mut placed, mut committed, mut most) = (0, 0, 0);
         for n in 0..200_000u32 {
             alive.remove(&n);
-            match slabs.place(ALIGN, || Some(n)) {
+            match Slabs::place_unlocked(&slabs, ALIGN, || Some(n)) {
                 Some((_, _, p)) => {
                     placed += 1;
                     match life(n) {

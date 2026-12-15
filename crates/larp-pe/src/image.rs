@@ -166,7 +166,7 @@ impl ImageInfo {
                 characteristics: s.characteristics.get(LE).0,
             })
             .collect();
-        validate_section_ranges(&sections, size_of_image)?;
+        validate_section_ranges(&sections, size_of_image, data.len())?;
 
         let dir_present = |index: usize| {
             file.data_directory(index)
@@ -262,7 +262,11 @@ fn data_at<'a>(sections: &[SectionInfo], data: &'a [u8], rva: u32) -> Option<&'a
     data.get(start..start.checked_add(usize::try_from(len).ok()?)?)
 }
 
-fn validate_section_ranges(sections: &[SectionInfo], size_of_image: u32) -> Result<(), PeError> {
+fn validate_section_ranges(
+    sections: &[SectionInfo],
+    size_of_image: u32,
+    data_len: usize,
+) -> Result<(), PeError> {
     for section in sections {
         // Match rva_to_file_offset: raw padding beyond a nonzero VirtualSize is
         // not mapped, while a zero VirtualSize falls back to SizeOfRawData.
@@ -282,6 +286,23 @@ fn validate_section_ranges(sections: &[SectionInfo], size_of_image: u32) -> Resu
                 "section {} RVA range {:#x}..{end:#x} exceeds SizeOfImage {size_of_image:#x}",
                 section.name, section.rva
             )));
+        }
+        if section.file_size != 0 {
+            let raw_end = usize::try_from(section.file_offset)
+                .ok()
+                .and_then(|offset| offset.checked_add(section.file_size as usize))
+                .ok_or_else(|| {
+                    PeError::Malformed(format!(
+                        "section {} raw range at {:#x} with size {:#x} overflows",
+                        section.name, section.file_offset, section.file_size
+                    ))
+                })?;
+            if raw_end > data_len {
+                return Err(PeError::Malformed(format!(
+                    "section {} raw range {:#x}..{raw_end:#x} exceeds file size {data_len:#x}",
+                    section.name, section.file_offset
+                )));
+            }
         }
     }
     Ok(())
@@ -377,6 +398,22 @@ fn entries<'data>(
 }
 
 fn parse_exports(file: &PeFile64<'_>, size_of_image: u32) -> Result<Vec<ExportInfo>, PeError> {
+    if let Some(dd) = file.data_directory(pe::IMAGE_DIRECTORY_ENTRY_EXPORT) {
+        let directory_rva = dd.virtual_address.get(LE);
+        let directory_size = dd.size.get(LE);
+        if directory_rva != 0 {
+            let directory_end = directory_rva.checked_add(directory_size).ok_or_else(|| {
+                PeError::Malformed(format!(
+                    "export directory RVA {directory_rva:#x} + size {directory_size:#x} overflows image bounds"
+                ))
+            })?;
+            if directory_end > size_of_image {
+                return Err(PeError::Malformed(format!(
+                    "export directory {directory_rva:#x}..{directory_end:#x} is outside the image (size {size_of_image:#x})"
+                )));
+            }
+        }
+    }
     let Some(table) = file.export_table()? else {
         return Ok(Vec::new());
     };
@@ -461,6 +498,14 @@ fn parse_tls(
                 )));
             }
             callback_rvas.push(rva);
+        }
+        if callback_rvas.len() == MAX_TLS_CALLBACKS
+            && let Some(slot) = array.as_chunks::<8>().0.get(MAX_TLS_CALLBACKS)
+            && u64::from_le_bytes(*slot) != 0
+        {
+            return Err(PeError::Malformed(format!(
+                "TLS callback array has more than {MAX_TLS_CALLBACKS} callbacks"
+            )));
         }
     }
     Ok(Some(TlsInfo {
@@ -802,5 +847,42 @@ mod tests {
         let msg = entry_rva_error(0x2001);
         assert!(msg.contains("entry point RVA 0x2001"), "{msg}");
         assert!(msg.contains("SizeOfImage 0x2000"), "{msg}");
+    }
+
+    #[test]
+    fn section_raw_range_past_eof_is_rejected_and_zero_size_allowed() {
+        let mut data = build_pe_with_tls_callback(IMAGE_BASE + 0x1200);
+        const SECTION_HEADER: usize = 0x188;
+        data[SECTION_HEADER + 16..SECTION_HEADER + 20].copy_from_slice(&0x201u32.to_le_bytes());
+        let err = ImageInfo::parse(&data).expect_err("raw range past EOF must be rejected");
+        assert!(matches!(err, PeError::Malformed(ref m) if m.contains("raw range")), "{err:?}");
+
+        // Zero-size section ignores PointerToRawData.
+        let mut zero_raw = build_pe_with_tls_callback(0);
+        const TLS_DIRECTORY: usize = 0x98 + 112 + 9 * 8;
+        zero_raw[SECTION_HEADER + 16..SECTION_HEADER + 20].copy_from_slice(&0u32.to_le_bytes());
+        zero_raw[SECTION_HEADER + 20..SECTION_HEADER + 24].copy_from_slice(&0xffff_fff0u32.to_le_bytes());
+        zero_raw[TLS_DIRECTORY..TLS_DIRECTORY + 8].fill(0);
+        assert_eq!(ImageInfo::parse(&zero_raw).expect("zero raw size parses").sections[0].file_size, 0);
+    }
+
+    #[test]
+    fn tls_callback_array_past_limit_is_rejected() {
+        const SECTION_HEADER: usize = 0x188;
+        const OPTIONAL_HEADER: usize = 0x98;
+        let mut data = build_pe_with_tls_callback(0);
+        let array_at = 0x300usize;
+        let end = array_at + (MAX_TLS_CALLBACKS + 1) * 8;
+        data.resize(end, 0);
+        let section_size = (end - 0x200) as u32;
+        data[OPTIONAL_HEADER + 56..OPTIONAL_HEADER + 60].copy_from_slice(&0x4000u32.to_le_bytes());
+        data[SECTION_HEADER + 8..SECTION_HEADER + 12].copy_from_slice(&section_size.to_le_bytes());
+        data[SECTION_HEADER + 16..SECTION_HEADER + 20].copy_from_slice(&section_size.to_le_bytes());
+        for i in 0..=MAX_TLS_CALLBACKS {
+            let at = array_at + i * 8;
+            data[at..at + 8].copy_from_slice(&(IMAGE_BASE + 0x1200).to_le_bytes());
+        }
+        let err = ImageInfo::parse(&data).expect_err("overlong TLS callback array must fail");
+        assert!(matches!(err, PeError::Malformed(ref m) if m.contains("more than")), "{err:?}");
     }
 }

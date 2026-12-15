@@ -121,11 +121,6 @@ static RENDER_THREAD: AtomicBool = AtomicBool::new(false);
 /// Why neither DLSS nor FSR answers in this run, where neither can.
 static NOT_USED: OnceLock<String> = OnceLock::new();
 
-/// Both sides of the title's render size are multiples of this: it makes
-/// targets of a half, a quarter and a sixteenth of the size rounding down
-/// and counts the 16-pixel tiles they hold rounding up.
-const GRID: i32 = 16;
-
 /// Whether `upscaler` can answer in this run.
 fn ready(upscaler: u32) -> bool {
     match upscaler {
@@ -317,15 +312,24 @@ pub fn answers() -> bool {
 }
 
 /// The render size on the path DLSS or FSR answers for an output of `width` x
-/// `height`: each side the scale taken of the output's, to the nearest
-/// line of the title's grid ([`GRID`]) that is not past the output's.
+/// `height`: clamped to the title's 256-tile lighting limit and snapped to `GRID`.
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
-    let side = |output: i32| {
-        let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
-        lines.min(output / GRID).max(1) * GRID
-    };
-    (side(width), side(height))
+    let asked = f64::from(f32::from_bits(taken() as u32));
+    let scale = larp_core::upscale::lit_scale(width, height, asked);
+    let size = larp_core::upscale::scaled_size(width, height, scale);
+    if scale < asked {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                asked,
+                scale,
+                output = format_args!("{width}x{height}"),
+                render = format_args!("{}x{}", size.0, size.1),
+                "upscaler: render size clamped to 4096 pixels per side (256 lighting tiles; said once)"
+            );
+        }
+    }
+    size
 }
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
@@ -354,7 +358,9 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the preset requested by default.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: default on RTX 20/30 (no FP8 tensor cores).
+const PRESET_K: u32 = 11;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: default on Ada/Blackwell/Other.
 const PRESET_M: u32 = 13;
 
 /// `NVSDK_NGX_SUCCEED`.
@@ -903,25 +909,40 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
-/// Read once, at NGX's start: a value it does not know is said once.
-fn preset() -> u32 {
+/// Default DLSS preset when `LARP_DLSS_PRESET` is unset: K on Turing/Ampere
+/// (no FP8 tensor cores), M on Ada/Blackwell/Other.
+fn default_preset(arch: crate::mfg::Arch) -> u32 {
+    use crate::mfg::Arch;
+    match arch {
+        Arch::AmpereTuring => PRESET_K,
+        Arch::Ada | Arch::Blackwell | Arch::Other => PRESET_M,
+    }
+}
+
+/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else `default`,
+/// and whether `LARP_DLSS_PRESET` explicitly named it.
+fn preset(default: u32) -> (u32, bool) {
     let value = std::env::var("LARP_DLSS_PRESET").ok();
-    parse_preset(value.as_deref()).unwrap_or_else(|v| {
-        tracing::warn!(
-            "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): preset M is asked"
-        );
-        PRESET_M
-    })
+    let named = value.as_deref().is_some_and(|v| !v.trim().is_empty());
+    match parse_preset(value.as_deref(), default) {
+        Ok(preset) => (preset, named),
+        Err(v) => {
+            tracing::warn!(
+                "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): preset {} is asked",
+                preset_name(default)
+            );
+            (default, false)
+        }
+    }
 }
 
 /// `LARP_DLSS_PRESET`'s value as NGX's preset number: `A`..`O` are 1..15,
 /// and a number is taken as it is if NGX has it (0, its default, to 15).
-/// Unset or blank is M; anything else is the trimmed value, refused.
-fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
+/// Unset or blank is `default`; anything else is the trimmed value, refused.
+fn parse_preset(value: Option<&str>, default: u32) -> Result<u32, &str> {
     let v = value.unwrap_or("").trim();
     if v.is_empty() {
-        return Ok(PRESET_M);
+        return Ok(default);
     }
     match v.parse::<u32>() {
         Ok(n @ 0..=15) => Ok(n),
@@ -1040,7 +1061,13 @@ pub fn prepare() -> Result<String, String> {
             model.as_deref().unwrap_or("none: LARP_DLSS_PATH unset")
         ));
     }
-    let preset = preset();
+    let arch = crate::mfg::arch();
+    let (preset, named) = preset(default_preset(arch));
+    let source = match (named, arch) {
+        (true, _) => "LARP_DLSS_PRESET",
+        (false, crate::mfg::Arch::AmpereTuring) => "default for RTX 20/30",
+        (false, _) => "default",
+    };
     let negate_jitter = parse_negate_jitter(std::env::var("LARP_DLSS_JITTER").ok().as_deref());
     let _ = NGX.set(Ngx {
         capability: get_capability,
@@ -1054,7 +1081,7 @@ pub fn prepare() -> Result<String, String> {
         negate_jitter,
     });
     Ok(format!(
-        "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",
+        "NGX core {core}, model folder {}, preset {} ({source}), parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
         preset_name(preset),
         layout.name,
@@ -1423,7 +1450,7 @@ fn once_failed(what: &str, result: u32) {
 }
 
 /// The perf-quality value for a render-to-output ratio. A size on the
-/// title's grid ([`GRID`]) lies a little to either side of its mode's
+/// title's grid ([`larp_core::upscale::GRID`]) lies a little to either side of its mode's
 /// ratio.
 fn perf_quality(ratio: f32) -> i32 {
     match ratio {
@@ -1883,23 +1910,25 @@ mod tests {
 
     #[test]
     fn the_dlss_preset_is_a_letter_or_a_number_ngx_knows_else_refused() {
-        // Unset or blank: M, nothing to say.
-        for value in [None, Some(""), Some("  "), Some("\t")] {
-            assert_eq!(parse_preset(value), Ok(13), "{value:?}");
+        for default in [11, 13] {
+            for value in [None, Some(""), Some("  "), Some("\t")] {
+                assert_eq!(parse_preset(value, default), Ok(default), "{value:?}");
+            }
         }
-        assert_eq!(parse_preset(Some("L")), Ok(12));
-        assert_eq!(parse_preset(Some(" k ")), Ok(11));
-        assert_eq!(parse_preset(Some("13")), Ok(13));
-        assert_eq!(parse_preset(Some("0")), Ok(0));
-        assert_eq!(parse_preset(Some("15")), Ok(15));
-        // Refused, with the trimmed value for the warning: the caller asks M.
-        assert_eq!(parse_preset(Some("Z")), Err("Z"));
-        assert_eq!(parse_preset(Some(" z ")), Err("z"));
-        assert_eq!(parse_preset(Some("KL")), Err("KL"));
-        assert_eq!(parse_preset(Some("16")), Err("16"));
-        assert_eq!(parse_preset(Some("99")), Err("99"));
-        assert_eq!(parse_preset(Some("-1")), Err("-1"));
-        assert_eq!(parse_preset(Some("1.5")), Err("1.5"));
+        assert_eq!(parse_preset(Some("L"), 13), Ok(12));
+        assert_eq!(parse_preset(Some(" k "), 13), Ok(11));
+        assert_eq!(parse_preset(Some("13"), 13), Ok(13));
+        assert_eq!(parse_preset(Some("0"), 13), Ok(0));
+        assert_eq!(parse_preset(Some("15"), 13), Ok(15));
+        for default in [11, 13] {
+            for value in ["Z", " z ", "KL", "16", "99", "-1", "1.5"] {
+                assert_eq!(parse_preset(Some(value), default), Err(value.trim()), "{value:?}");
+            }
+        }
+        assert_eq!(super::default_preset(crate::mfg::Arch::AmpereTuring), 11);
+        assert_eq!(super::default_preset(crate::mfg::Arch::Ada), 13);
+        assert_eq!(super::default_preset(crate::mfg::Arch::Blackwell), 13);
+        assert_eq!(super::default_preset(crate::mfg::Arch::Other), 13);
     }
 }
 

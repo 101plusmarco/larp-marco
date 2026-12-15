@@ -2364,22 +2364,22 @@ mod gpu {
                 .expect("vectorized s_buffer_load + rawBufferLoad.i32 must pass DXIL validator");
         }
         // Pre-opt rawBufferLoad.i32 calls (straight-line cached handle + shift):
-        // - SRV handle (1 t252) + SRV shift (1 t252, decoded from bits 28..29; 0 t253!), both reused by dwordx8
+        // - SRV handle (1 t252) + SRV shift (1 t252 word + 1 t253 dword), both reused by dwordx8
         // - dwordx4: 1x mask=15 (was 4x mask=1)
         // - dwordx8: 2x mask=15 (was 8x mask=1)
-        // - UAV shift (1 t252, decoded from bits 28..29; 0 t253!) + UAV handle (1 t252)
-        // Total = 7 pre-opt rawBufferLoad.i32 calls (0 rawBufferLoad.f32, 0 SLOT_SHIFTS)!
+        // - UAV shift (1 t252 word + 1 t253 dword) + UAV handle (1 t252)
+        // Total = 9 pre-opt rawBufferLoad.i32 calls (0 rawBufferLoad.f32): tabled words read t253.
         let raw_i32 = ops.iter().filter(|o| *o == "rawBufferLoad.i32").count();
         let raw_f32 = ops.iter().filter(|o| *o == "rawBufferLoad.f32").count();
         assert_eq!(raw_f32, 0, "integer raw buffer loads must use rawBufferLoad.i32: {ops:?}");
         assert!(
-            !lowered.root_srvs.contains(&super::super::SLOT_SHIFTS),
-            "pure-table raw buffer shader must not declare SLOT_SHIFTS (t253): {:?}",
+            lowered.root_srvs.contains(&super::super::SLOT_SHIFTS),
+            "a table word's raw-view shift must come from SLOT_SHIFTS (t253): {:?}",
             lowered.root_srvs
         );
         assert_eq!(
-            raw_i32, 7,
-            "expected 7 pre-opt rawBufferLoad.i32 calls (1x4 + 2x4 + cached t252 handle/shift, 0 t253), got {raw_i32}: {ops:?}"
+            raw_i32, 9,
+            "expected 9 pre-opt rawBufferLoad.i32 calls (1x4 + 2x4 + cached t252 handle/shift + t253 shift per view), got {raw_i32}: {ops:?}"
         );
     }
 
@@ -3400,13 +3400,13 @@ mod gpu {
             code: pure_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
 
-        // At VIEW_LIMIT = 0: 0 t253 loads, no heap-index UMin.
+        // At VIEW_LIMIT = 0: no heap-index UMin; tabled raw views read t253.
         super::super::set_view_heap_limit(0);
         super::super::set_view_title_limit(0);
         let (pure_nolim, nolim_ops) = lower_program(&pure_native);
         assert!(
-            !pure_nolim.root_srvs.contains(&super::super::SLOT_SHIFTS),
-            "pure-table raw shader must not use SLOT_SHIFTS (t253): {:?}",
+            pure_nolim.root_srvs.contains(&super::super::SLOT_SHIFTS),
+            "pure-table raw shader must read its shifts from SLOT_SHIFTS (t253): {:?}",
             pure_nolim.root_srvs
         );
         let nolim_umins = nolim_ops.iter().filter(|o| *o == "binary.i32").count();
@@ -3419,8 +3419,8 @@ mod gpu {
         super::super::set_view_title_limit(13);
         let (pure_shader, lim_ops) = lower_program(&pure_native);
         assert!(
-            !pure_shader.root_srvs.contains(&super::super::SLOT_SHIFTS),
-            "pure-table raw shader with VIEW_LIMIT must not declare SLOT_SHIFTS (t253): {:?}",
+            pure_shader.root_srvs.contains(&super::super::SLOT_SHIFTS),
+            "pure-table raw shader with VIEW_LIMIT must read its shifts from SLOT_SHIFTS (t253): {:?}",
             pure_shader.root_srvs
         );
         let lim_umins = lim_ops.iter().filter(|o| *o == "binary.i32").count();
@@ -3586,9 +3586,11 @@ mod gpu {
                 std::ptr::copy_nonoverlapping(t252_words.as_ptr(), p.cast::<u32>(), t252_words.len());
                 lists.Unmap(0, None);
 
-                let shifts = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let shifts_bytes = (t253_words.len() * 4).max(256);
+                let shifts =
+                    buffer(device, shifts_bytes as u64, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
                 shifts.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
-                std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
+                std::ptr::write_bytes(p.cast::<u8>(), 0, shifts_bytes);
                 std::ptr::copy_nonoverlapping(t253_words.as_ptr(), p.cast::<u32>(), t253_words.len());
                 shifts.Unmap(0, None);
 
@@ -3771,18 +3773,21 @@ mod gpu {
                 Ok(h) => h,
                 Err(_) => continue,
             };
-            // Pure-table shifts 0, 4, 8, 12 (with t253 deliberately empty/poisoned to prove t252 decode!).
-            let poison_t253 = [12u32, 12, 12, 12];
+            // Pure-table shifts 0, 4, 8, 12 from t253 (slot 0), each under a stale packed shift
+            // in the table word: only t253 reflects an in-place heap slot rewrite.
+            let poison_t253 = [12u32, 0, 12, 12];
             for (shift, want) in [
                 (0u32, 0x1111_0000u32),
                 (4, 0x2222_0004),
                 (8, 0x3333_0008),
                 (12, 0x4444_000C),
             ] {
-                let word = ((shift >> 2) << 28) | 0;
-                let (out, sentinel) = run_p3c1(&host, &pure_shader, &[word, 1], &poison_t253, 0, 0)
+                let stale = (shift + 4) % 16;
+                let word = ((stale >> 2) << 28) | 0;
+                let t253 = [shift, 0, 12, 12];
+                let (out, sentinel) = run_p3c1(&host, &pure_shader, &[word, 1], &t253, 0, 0)
                     .unwrap_or_else(|e| panic!("{label} pure shift {shift}: {e}"));
-                assert_eq!(out[0], want, "{label}: pure-table shift={shift} mismatch");
+                assert_eq!(out[0], want, "{label}: pure-table shift={shift} under stale packed {stale} mismatch");
                 assert_eq!(sentinel, 0xDEAD_BEEF, "{label}: sentinel corrupted on shift={shift}");
             }
             // Pure-table BYTES_IN_HEAP at offset 16 bytes (units = 1 -> slot 14 byte 16).
@@ -3798,9 +3803,10 @@ mod gpu {
             assert_eq!(out[0], 0x5555_0010, "{label}: BYTES_IN_HEAP offset 16 mismatch");
             assert_eq!(sentinel, 0xDEAD_BEEF);
 
-            // Pure-table raw UAV packed shift = 8 (writes byte 8 -> out[2], leaves out[0] == 0).
-            let (out, sentinel) = run_p3c1(&host, &pure_shader, &[0, (2 << 28) | 1], &poison_t253, 0, 0)
+            // Pure-table raw UAV t253 shift = 8 under stale packed 4 (writes byte 8 -> out[2]).
+            let (out, sentinel) = run_p3c1(&host, &pure_shader, &[0, (1 << 28) | 1], &[0, 8, 12, 12], 0, 0)
                 .unwrap_or_else(|e| panic!("{label} raw UAV shift=8: {e}"));
+            assert_eq!(out[1], 0, "{label}: raw UAV t253 shift=8 must not take stale packed 4");
             assert_eq!(out[0], 0, "{label}: raw UAV shift=8 must not write byte 0");
             assert_eq!(out[2], 0x1111_0000, "{label}: raw UAV shift=8 must write byte 8 (out[2])");
             assert_eq!(sentinel, 0xDEAD_BEEF);
@@ -3862,9 +3868,10 @@ mod gpu {
             // list finds whatever the title keeps there) reads the null view at
             // VIEW_LIMIT, not slot `0x0FFF_FFF0` of a 16-slot heap. Slots 0, 3 and 14 hold
             // `src_buf`, so a read of a live slot would not give 0.
+            let full_t253 = vec![0u32; super::super::SLOT_STRIDES_COUNT as usize];
             null_srv_at_limit.set(true);
             for word in [16u32, 0x0FFF_FFF0, (3 << 28) | 0x0FFF_FFF0] {
-                let (out, sentinel) = run_p3c1(&host, &pure_shader, &[word, 1], &poison_t253, 0, 0)
+                let (out, sentinel) = run_p3c1(&host, &pure_shader, &[word, 1], &full_t253, 0, 0)
                     .unwrap_or_else(|e| panic!("{label} raw SRV word {word:#010x} past the heap: {e}"));
                 assert_eq!(out[0], 0, "{label}: raw SRV word {word:#010x} past the heap must read the null view");
                 assert_eq!(sentinel, 0xDEAD_BEEF, "{label}: sentinel corrupted on word {word:#010x}");

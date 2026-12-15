@@ -1664,7 +1664,56 @@ static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
 /// Approximate upload bytes currently queued in `larp-reaper`; batches that
 /// would push retained memory over `REAPER_BYTE_BUDGET` drop inline instead.
 static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static REAPER_ENTRIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+const REAPER_ENTRY_BUDGET: usize = 4096;
+const MIN_ENTRY_BYTES: usize = 4096;
+/// Charge per unsized (`bytes == 0`) item so unknown-size objects cannot bypass
+/// `REAPER_BYTE_BUDGET` (caps concurrent unsized items at 64).
+const UNKNOWN_ENTRY_BYTES: usize = REAPER_BYTE_BUDGET / 64;
+
+#[inline]
+fn reaper_entry_charge(bytes: usize) -> usize {
+    if bytes == 0 {
+        UNKNOWN_ENTRY_BYTES
+    } else {
+        bytes.max(MIN_ENTRY_BYTES)
+    }
+}
+
+/// Attempts to enqueue `(entries, bytes, batch)` onto `larp-reaper` within both
+/// byte and entry budgets; drops `batch` inline when disabled or over budget.
+fn send_to_reaper(entries: usize, bytes: usize, batch: Vec<ReleaseEntry>) {
+    if crate::perf_flags::opt_release_held()
+        && entries <= REAPER_ENTRY_BUDGET
+        && bytes <= REAPER_BYTE_BUDGET
+        && let Some(tx) = reaper_tx()
+    {
+        let prev_entries = REAPER_ENTRIES.fetch_add(entries, Ordering::Relaxed);
+        if prev_entries.saturating_add(entries) <= REAPER_ENTRY_BUDGET {
+            let prev_bytes = REAPER_BYTES.fetch_add(bytes, Ordering::Relaxed);
+            if prev_bytes.saturating_add(bytes) <= REAPER_BYTE_BUDGET {
+                if let Err(
+                    std::sync::mpsc::TrySendError::Full((e, b, batch))
+                    | std::sync::mpsc::TrySendError::Disconnected((e, b, batch)),
+                ) = tx.try_send((entries, bytes, batch))
+                {
+                    if b != 0 {
+                        REAPER_BYTES.fetch_sub(b, Ordering::Relaxed);
+                    }
+                    if e != 0 {
+                        REAPER_ENTRIES.fetch_sub(e, Ordering::Relaxed);
+                    }
+                    drop(batch);
+                }
+                return;
+            }
+            REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+        }
+        REAPER_ENTRIES.fetch_sub(entries, Ordering::Relaxed);
+    }
+    drop(batch);
+}
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     #[cfg(test)]
@@ -1706,12 +1755,12 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     }
 }
 
-static REAPER_TX: OnceLock<Option<std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>>> = OnceLock::new();
+static REAPER_TX: OnceLock<Option<std::sync::mpsc::SyncSender<(usize, usize, Vec<ReleaseEntry>)>>> = OnceLock::new();
 
-fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>> {
+fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, usize, Vec<ReleaseEntry>)>> {
     REAPER_TX
         .get_or_init(|| {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<ReleaseEntry>)>(64);
+            let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, usize, Vec<ReleaseEntry>)>(64);
             std::thread::Builder::new()
                 .name("larp-reaper".into())
                 .spawn(move || {
@@ -1722,10 +1771,13 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
                         };
                         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                     }
-                    while let Ok((bytes, batch)) = rx.recv() {
+                    while let Ok((entries, bytes, batch)) = rx.recv() {
                         drop(batch);
                         if bytes != 0 {
                             REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+                        }
+                        if entries != 0 {
+                            REAPER_ENTRIES.fetch_sub(entries, Ordering::Relaxed);
                         }
                     }
                 })
@@ -1751,7 +1803,7 @@ fn flush_reaper() {
     }
     let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
     let entry: ReleaseEntry = (0, 0, Box::new(Ping(Some(done_tx))));
-    if tx.send((0, vec![entry])).is_ok() {
+    if tx.send((0, 0, vec![entry])).is_ok() {
         let _ = done_rx.recv_timeout(std::time::Duration::from_secs(2));
     }
 }
@@ -1839,57 +1891,23 @@ fn bury(finished: u64) {
     if release_done.is_empty() {
         return;
     }
+    let batch_entries = release_done.len();
     let batch_bytes = release_done
         .iter()
-        .fold(0usize, |acc, (_, b, _)| acc.saturating_add(*b));
-    if crate::perf_flags::opt_release_held()
-        && batch_bytes <= REAPER_BYTE_BUDGET
-        && let Some(tx) = reaper_tx()
-    {
-        let prev = REAPER_BYTES.fetch_add(batch_bytes, Ordering::Relaxed);
-        if prev.saturating_add(batch_bytes) <= REAPER_BYTE_BUDGET {
-            if let Err(
-                std::sync::mpsc::TrySendError::Full((bytes, batch))
-                | std::sync::mpsc::TrySendError::Disconnected((bytes, batch)),
-            ) = tx.try_send((batch_bytes, release_done))
-            {
-                if bytes != 0 {
-                    REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
-                }
-                drop(batch);
-            }
-            return;
-        }
-        REAPER_BYTES.fetch_sub(batch_bytes, Ordering::Relaxed);
-    }
-    drop(release_done);
+        .fold(0usize, |acc, (_, b, _)| acc.saturating_add(reaper_entry_charge(*b)));
+    send_to_reaper(batch_entries, batch_bytes, release_done);
 }
 
 /// Immediately offloads an already-settled release-only object to `larp-reaper`
 /// when `LARP_OPT_RELEASE_HELD` is active and within budget; else drops inline.
 pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
-    if crate::perf_flags::opt_release_held()
-        && bytes <= REAPER_BYTE_BUDGET
-        && let Some(tx) = reaper_tx()
-    {
-        let prev = REAPER_BYTES.fetch_add(bytes, Ordering::Relaxed);
-        if prev.saturating_add(bytes) <= REAPER_BYTE_BUDGET {
-            let entry: ReleaseEntry = (0, bytes, Box::new(object));
-            if let Err(
-                std::sync::mpsc::TrySendError::Full((b, batch))
-                | std::sync::mpsc::TrySendError::Disconnected((b, batch)),
-            ) = tx.try_send((bytes, vec![entry]))
-            {
-                if b != 0 {
-                    REAPER_BYTES.fetch_sub(b, Ordering::Relaxed);
-                }
-                drop(batch);
-            }
-            return;
-        }
-        REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+    let charge = reaper_entry_charge(bytes);
+    if !crate::perf_flags::opt_release_held() || charge > REAPER_BYTE_BUDGET {
+        drop(object);
+        return;
     }
-    drop(object);
+    let entry: ReleaseEntry = (0, bytes, Box::new(object));
+    send_to_reaper(1, charge, vec![entry]);
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -3702,6 +3720,8 @@ pub(crate) struct HostList {
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
     /// (`crate::barriers`): cast once when the list is made.
     pub(crate) list7: ID3D12GraphicsCommandList7,
+    /// Per-list draw/dispatch/drop counts flushed on `close` and `Drop`.
+    pub(crate) draw_counts: crate::draw::ListDrawCounts,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
@@ -7514,7 +7534,9 @@ pub(crate) fn settle_now(why: usize) {
     if !late() {
         return;
     }
-    let Some(host) = host() else {
+    // Without a published host there are no flights to settle; an early CPU
+    // fence wait must not trigger D3D12 device creation.
+    let Some(host) = host_if_initialized() else {
         return;
     };
     let locking = crate::submitzones::within(crate::submitzones::Kind::Lock);
@@ -8415,6 +8437,7 @@ impl Host {
             Ok(HostList {
                 list,
                 list7,
+                draw_counts: crate::draw::ListDrawCounts::new(),
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
                 scratch: Mutex::default(),
@@ -11003,7 +11026,9 @@ impl Host {
             .line
             .iter()
             .filter_map(|item| match item {
-                Late::Run(flight) if flight.queue == of && flight.fence > floor => Some((flight.fence, flight.touch_ref())),
+                Late::Run(flight) if flight.queue == of && flight.fence > floor && flight.fence <= latest => {
+                    Some((flight.fence, flight.touch_ref()))
+                }
                 _ => None,
             })
             .collect();
@@ -11365,13 +11390,84 @@ impl Host {
         })
     }
 
+    /// Executes a frame-generation command list on the graphics queue while
+    /// keeping host resource retirement deferred until it completes.
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
-        // SAFETY: a closed list, our queue and the caller's fence.
-        self.with_queue(crate::queues::GRAPHICS, |queue| unsafe {
-            queue.ExecuteCommandLists(&[Some(list.cast()?)]);
-            queue.Signal(fence, value)
-        })?;
-        self.card_sent(crate::queues::GRAPHICS);
+        let cmd: ID3D12CommandList = list.cast()?;
+        let graphics = crate::queues::GRAPHICS;
+        let ahead = late();
+        if ahead {
+            late_threads();
+        }
+        let active = enter_submit_guard();
+        if !ahead {
+            // Timing mode has no relay: keep the submit guard live until GPU
+            // completion using a private event so `self.event` stays owned by
+            // the main submission thread.
+            // SAFETY: private auto-reset event closed before returning.
+            let event = unsafe { CreateEventW(None, false, false, None) }?;
+            let signal = self.with_queue(graphics, |queue| unsafe {
+                queue.ExecuteCommandLists(&[Some(cmd)]);
+                queue.Signal(fence, value)
+            });
+            let completion = signal.and_then(|()| unsafe { fence.SetEventOnCompletion(value, event) });
+            if completion.is_ok() {
+                wait_card(event, "frame generation");
+            }
+            // SAFETY: no pending completion remains on the private event.
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(event);
+            }
+            if let Err(error) = completion {
+                fail(format_args!("frame generation: caller fence failed after execution ({error})"));
+            }
+            self.card_sent(graphics);
+            return Ok(());
+        }
+        // Lock order matches `execute_own`/`submit`: `submitted` -> `graphics_queue_lock` -> `line`.
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let number = active.advance_started();
+        submitted[graphics] += 1;
+        let mark = submitted[graphics];
+        let (caller, host_sig) = self.with_queue(graphics, |queue| unsafe {
+            queue.ExecuteCommandLists(&[Some(cmd)]);
+            let caller = queue.Signal(fence, value);
+            let host_sig = queue
+                .Signal(&self.fences[graphics], mark)
+                .or_else(|_| queue.Signal(&self.fences[graphics], mark));
+            (caller, host_sig)
+        });
+        let sent_at = crate::cardzones::sent_at();
+        {
+            let mut line = line();
+            line.lists += 1;
+            line.line.push(Late::Run(Flight {
+                number,
+                queue: graphics,
+                fence: mark,
+                lists: Vec::new(),
+                order: Vec::new(),
+                card: None,
+                back: Vec::new(),
+                closed: Vec::new(),
+                backs: Vec::new(),
+                touch: None,
+                layers: Vec::new(),
+                sent_at,
+            }));
+        }
+        self.signalled[graphics].store(mark, Ordering::Release);
+        LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
+        LINE_MOVED.notify_one();
+        RELAY_MOVED.notify_one();
+        drop(submitted);
+        if let Err(error) = host_sig {
+            fail(format_args!("frame generation: graphics fence signal failed after retry ({error})"));
+        }
+        if let Err(error) = caller {
+            fail(format_args!("frame generation: caller fence signal failed after execution ({error})"));
+        }
+        self.card_sent(graphics);
         Ok(())
     }
 
@@ -12544,6 +12640,7 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        self.draw_counts.flush();
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -19163,18 +19260,16 @@ impl Host {
     }
 
     /// [`ZEROS_LEN`] bytes of zeros in the card's memory, for copies to
-    /// take zeros from (`crate::shadow::OwnedSend::tail`): a committed
-    /// buffer as the system made it, which nothing writes. Made at the
-    /// first call, for the run; none if it could not be made then.
+    /// take zeros from (`crate::shadow::OwnedSend::tail`): retries on a later
+    /// frame if allocation fails under transient memory pressure.
     pub(crate) fn zeros(&self) -> Option<&'static ID3D12Resource> {
-        static ZEROS: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
-        ZEROS
-            .get_or_init(|| {
-                let zeros = self.uav_buffer(Pool::Copies, ZEROS_LEN)?;
-                name(&zeros, || "zeros for copies' tails".to_owned());
-                Some(zeros)
-            })
-            .as_ref()
+        static ZEROS: OnceLock<ID3D12Resource> = OnceLock::new();
+        static FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        crate::shadow::kept_once(&ZEROS, &FAILED, crate::frame::current(), || {
+            let zeros = self.uav_buffer(Pool::Copies, ZEROS_LEN)?;
+            name(&zeros, || "zeros for copies' tails".to_owned());
+            Some(zeros)
+        })
     }
 
     /// A device-local buffer shaders may write (unordered access) and indirect
@@ -21062,6 +21157,7 @@ pub(crate) mod pix_test_support {
         let host_list = HostList {
             list,
             list7,
+            draw_counts: crate::draw::ListDrawCounts::new(),
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             scratch: Mutex::default(),

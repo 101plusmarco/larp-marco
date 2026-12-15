@@ -37,25 +37,37 @@ static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new()
 /// crash can be read after the console is gone.
 pub fn log_crashes_to(file: std::path::PathBuf) {
     if LOG.set(file).is_ok() {
-        let print = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            print(info);
-            append_to_log(&format!(
-                "larp: panic on thread {:?}: {info}\n{}",
-                std::thread::current().name().unwrap_or("?"),
-                title_output()
-            ));
+        std::panic::set_hook(Box::new(|info| {
+            let name = std::thread::current().name().unwrap_or("?").to_owned();
+            let backtrace = std::backtrace::Backtrace::capture();
+            let mut report = format!("larp: panic on thread {name:?}: {info}\n{}", title_output());
+            let mut stderr = format!("thread '{name}' {info}");
+            if backtrace.status() == std::backtrace::BacktraceStatus::Captured {
+                report.push_str(&format!("\n{backtrace}"));
+                stderr.push_str(&format!("\n{backtrace}"));
+            }
+            // Preserve the crash report even when stderr is full or closed.
+            append_to_log(&report);
+            stderr.push('\n');
+            write_stderr_best_effort(&stderr);
         }));
     }
 }
 
+fn write_best_effort(writer: &mut impl std::io::Write, text: &str) {
+    let _ = std::io::Write::write_all(writer, text.as_bytes());
+}
+
+fn write_stderr_best_effort(text: &str) {
+    write_best_effort(&mut std::io::stderr().lock(), text);
+}
+
 /// Appends a failure that is not an exception (the host GPU's) to the crash
-/// log, with the title's last debug output, and prints it.
+/// log, with the title's last debug output, and best-effort prints it.
 pub fn log_crash(text: &str) {
-    let text = format!("{text}
-{}", title_output());
-    eprint!("{text}");
+    let text = format!("{text}\r\n{}", title_output());
     append_to_log(&text);
+    write_stderr_best_effort(&text);
 }
 
 fn append_to_log(text: &str) {
@@ -1578,5 +1590,24 @@ mod path_name_tests {
         assert_eq!(path_name(&buf, 300).len(), 260);
         assert_eq!(path_name(&buf, 260).len(), 260);
         assert_eq!(path_name(&buf, 0).len(), 0);
+    }
+
+    #[test]
+    fn stderr_write_failure_is_ignored() {
+        struct FullDisk(bool);
+        impl std::io::Write for FullDisk {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                self.0 = true;
+                Err(std::io::Error::other("disk full"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer = FullDisk(false);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            write_best_effort(&mut writer, "panic report\n");
+        })).is_ok());
+        assert!(writer.0);
     }
 }

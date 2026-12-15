@@ -192,6 +192,12 @@ pub fn placed(push: usize) {
     PUSH.store(push, Relaxed);
 }
 
+/// Whether frees are held back from the title's pool (detour placed).
+#[inline]
+pub(crate) fn active() -> bool {
+    PUSH.load(Relaxed) != 0
+}
+
 /// The title freed the view slot at `slot` (its record's address), and the
 /// layer has been told: the record reads as no view from here on, and the
 /// slot goes back to the title's pool when no list in flight can name it
