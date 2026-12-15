@@ -6,13 +6,20 @@
 
 **larp-marco** is an independent, performance- and stability-focused fork of [LarpCity](https://github.com/larpcity/larp) (itself derived from [VIctory](https://github.com/Marvisak/VIctory) and CNF's original `larp`), a compatibility layer that runs an Xbox Series title natively on Windows from files the user supplies.
 
-A release build of **larp-marco** identifies itself as `LarpCity v1.2.0-marco` in the window title bar and logs `larp build v1.2.0-marco` on startup (local builds without `LARP_BUILD` show `dev`). All runtime filenames and switches remain compatible with existing Larp folders (`larp.exe`, `options.ini`, `controls.ini`, `game-dir.txt`, `data\`, `cache\`, and `LARP_*` environment variables).
+A release build of **larp-marco** identifies itself as `LarpCity v1.3.0-marco` in the window title bar and logs `larp build v1.3.0-marco` on startup (local builds without `LARP_BUILD` show `dev`). All runtime filenames and switches remain compatible with existing Larp folders (`larp.exe`, `options.ini`, `controls.ini`, `game-dir.txt`, `data\`, `cache\`, and `LARP_*` environment variables).
 
 **This repository contains no game files, code, or assets.** You must provide your own copy of the game. This project is not affiliated with or endorsed by the game's developer or publisher.
 
 ---
 
-## What's Different in `larp-marco` (v1.2.0)
+## What's Different in `larp-marco` (v1.3.0)
+
+### Upstream `v1.4-rc.1` Stability, GPU, Shader & Input Fixes (Tailored for `larp-marco`)
+- **Memory, pager & GPU sync stability:** Eliminated lock-held heap/slab creation and mip allocation stalls; moved descriptor/resource retirement out of hot locks; added checked page-range math, pending-block byte budgets, and lightweight TLS refusal-streak backoff in the pager; added `buffer_held` residency tracking, epoch-reserved texture events, TLS frame snapshots, `run_own` graphics fence synchronization, and unified GPU reaper byte/entry budgets.
+- **DLSS, D3D12 spec & crash recovery:** Shared render-size clamping and 256-tile lighting bounds (`larp_core::upscale`), Ampere/Turing Preset K default, `host_if_initialized` guards, zero-SRV/CBV & VB/IB bounds clamping, `D3D12MemAlloc` TLSF initialization fix, command-list copy/clear/resolve/indirect guards, sampler sanitization with `D3D12_OPTIONS19`, `GetCopyableFootprints` sizing, 1-bit CLOCK descriptor eviction, and pipeline compile panic recovery with RAII cleanup.
+- **Driving stutter, cache & RT reuse:** 64-byte aligned `ListDrawCounts`, headroom-tiered `LARP_KEEP_WORLD_LOAD` (default-on), `RUNTIME_ONLY` manifest filtering, AVX2 `MOVNTDQA` streaming mip reads, batched 16 MiB idle shadow releases, deduplicated RT `live_parts`, and precomputed `geom_sig` RT update index reuse skipping redundant compacted-size queries.
+- **Shader translator & HLSL replacements (`Cache: FULL`):** Fixed tabled raw-view shifts (`t253`), switched shadow tile counters/writers to `RWBuffer<uint>` (plus `eae3498e6553afa8` replacement), reused pre-branch ballot in GI binning, clamped negative ray-query `TMin` across 7 RT replacements while preserving `v1.2.0` shader wins, fixed `execz` reconvergence barriers, uniform vs non-uniform heap handle folding/reuse, composite `SLOT_STRIDES` phi resolution, cube explicit-gradient `_cl` LOD clamping, `v_permlane` console-lane detection, exact `v_cvt_rpi_i32_f32` / `s_add_i32` overflow, bit-exact subnormal ray extents, and idle LDS read guards.
+- **PE, loader, HLE & input:** Bounded PE/relocation parsing and TLS callback counts, stderr-tolerant crash logging, hardened system DLL loading and `GetModuleFileName` handling, cross-mode `SetThreadAffinityMask`, DirectStorage worker panic containment, XAsync task reclaim & zeroed `AsyncBlock` reuse (preserving `TimerWheel`), coherent packed `AtomicU64` raw mouse motion, automatic mouse recapture after map/F10/focus loss without a mouse move, pad-opened map cursor suppression, controller-disconnected stand-in hold (`DropPause`), and keeping `Space=X` jump on boats.
 
 ### Graphics Settings ~5 FPS Drop Fix
 - Fixed persistent severe FPS drops (~5 FPS until restarting the game) when changing graphics settings mid-session.
@@ -49,11 +56,11 @@ A release build of **larp-marco** identifies itself as `LarpCity v1.2.0-marco` i
 
 Download from [**Releases**](https://github.com/101plusmarco/larp-marco/releases/latest):
 
-- **First-time install (`FULL` zip, ~130 MB):** `larp-marco-v1.2.0-windows-nvidia-FULL.zip` — complete ready-to-run folder including `bin\larp.exe`, `bin\shader-replace\`, DLSS, FSR, Agility SDK (`D3D12\`), VC++ runtime DLLs, and launcher scripts.
-- **Updating an existing Larp / larp-marco folder (`UPDATE` zip, ~18 MB):** `larp-marco-v1.2.0-windows-nvidia-UPDATE.zip` — replaces `bin\larp.exe`, `bin\shader-replace\`, and launcher scripts while preserving `options.ini`, `controls.ini`, `game-dir.txt`, `user.ps1`/`user.env`, `data\` (saves), `cache\`, and mods.
+- **First-time install (`FULL` zip, ~130 MB):** `larp-marco-v1.3.0-windows-nvidia-FULL.zip` — complete ready-to-run folder including `bin\larp.exe`, `bin\shader-replace\`, DLSS, FSR, Agility SDK (`D3D12\`), VC++ runtime DLLs, and launcher scripts.
+- **Updating an existing Larp / larp-marco folder (`UPDATE` zip, ~18 MB):** `larp-marco-v1.3.0-windows-nvidia-UPDATE.zip` — replaces `bin\larp.exe`, `bin\shader-replace\`, and launcher scripts while preserving `options.ini`, `controls.ini`, `game-dir.txt`, `user.ps1`/`user.env`, `data\` (saves), `cache\`, and mods.
 
 ### First Install Steps
-1. **Extract** `larp-marco-v1.2.0-windows-nvidia-FULL.zip` into a new folder (not inside your game folder).
+1. **Extract** `larp-marco-v1.3.0-windows-nvidia-FULL.zip` into a new folder (not inside your game folder).
 2. **Run `configure.cmd`** once and select your unpacked game folder (containing `game_scarlett_master.exe` and `.rpf` files).
 3. **NVIDIA shader heap (once):** Open **PowerShell as Administrator** in the extracted folder and run:
    ```powershell
@@ -63,7 +70,7 @@ Download from [**Releases**](https://github.com/101plusmarco/larp-marco/releases
 4. **Laptops / hybrid GPUs:** In **Windows Settings → System → Display → Graphics**, add `bin\larp.exe` and set it to **High Performance** (dedicated GPU).
 5. **Launch** with `series-s.cmd` (recommended for 8–12 GB VRAM) or `series-x.cmd` (16 GB+ VRAM). Wait for the shader compilation counter at the top of the window to reach 100% before pressing input.
 
-> **Shader Cache Note (`v1.2.0`):** Because `v1.2.0` updates both runtime DXIL codegen and replacement shaders (`Cache: FULL`), the first launch rebuilds translated shaders once automatically while reusing driver PSO blobs for unchanged DXIL. **Do not delete `data\` (your saves).**
+> **Shader Cache Note (`v1.3.0`):** Because `v1.3.0` updates both runtime DXIL codegen and replacement shaders (`Cache: FULL`), the first launch rebuilds translated shaders once automatically while reusing driver PSO blobs for unchanged DXIL. **Do not delete `data\` (your saves).**
 
 ### In-Game Hotkeys
 
@@ -106,7 +113,7 @@ Review the archive for any personal paths or settings, then attach `logs\larp-lo
 Requirements: Windows 10/11 x64, Rust (`stable`), Visual Studio C++ Build Tools (MSVC), and Windows 10/11 SDK (`dxc.exe`).
 
 ```powershell
-$env:LARP_BUILD = 'v1.2.0-marco'
+$env:LARP_BUILD = 'v1.3.0-marco'
 cargo test --workspace
 cargo build --release -p larp
 ```
