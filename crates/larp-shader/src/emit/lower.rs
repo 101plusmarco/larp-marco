@@ -7390,7 +7390,7 @@ impl<'a> Lower<'a> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
-        let mut x = self.src(inst, k)?;
+        let mut x = self.src_bits(inst, k)?;
         let c = self.cur;
         if v.abs >> k & 1 != 0 {
             let m = self.s.m.i32(0x7FFF_FFFF);
@@ -7497,14 +7497,14 @@ impl<'a> Lower<'a> {
             && modifiers(j) == modifiers(k)
     }
 
-    fn src(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+    /// Raw 32-bit bits of VALU source `k` (with SDWA selection), ignoring
+    /// `abs`/`neg` modifiers so bitwise sign-modifier callers like
+    /// [`Self::modified_src_bits`] can apply them directly.
+    fn src_bits(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
         let op = *v.src.get(k).ok_or("a missing operand")?;
-        if v.abs >> k & 1 != 0 || v.neg >> k & 1 != 0 {
-            return Err("integer operand modifiers");
-        }
         match self.src0 {
             Some(x) if k == 0 => Ok(x),
             _ => {
@@ -7515,6 +7515,16 @@ impl<'a> Lower<'a> {
                 })
             }
         }
+    }
+
+    fn src(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        if v.abs >> k & 1 != 0 || v.neg >> k & 1 != 0 {
+            return Err("integer operand modifiers");
+        }
+        self.src_bits(inst, k)
     }
 
     fn unary(&mut self, op: u32, f: V) -> V {

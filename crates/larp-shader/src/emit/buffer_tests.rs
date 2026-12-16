@@ -1453,6 +1453,22 @@ mod gpu {
         assert!(all_uniform(&handles), "{handles:?}");
     }
 
+    #[test]
+    fn v_mov_and_v_cndmask_accept_abs_and_neg_modifiers() {
+        // VOP3 v_mov_b32_e64 v1, -|v0| (VOP1 op 0x001 -> VOP3 0x181, abs=0b001, neg=0b001, src0=v0=256)
+        let mov_neg_abs = [0xD581_0101u32, (1u32 << 29) | 256];
+        // VOP3 v_cndmask_b32_e64 v2, -v0, |v1|, vcc_lo (VOP2 op 0x001 -> VOP3 0x101, abs=0b010, neg=0b001)
+        let cnd_mod = [0xD501_0202u32, (1u32 << 29) | (106u32 << 18) | (257u32 << 9) | 256];
+        let body = [
+            v_cmp_eq_v0(0),
+            mov_neg_abs[0],
+            mov_neg_abs[1],
+            cnd_mod[0],
+            cnd_mod[1],
+        ];
+        build_cs_with(&body, false, [32, 1, 1], false, true);
+    }
+
     /// A wave32 program on a wave32 host in a group of one wave: the console wave is the
     /// host's, the skip is taken wave-wide.
     #[test]

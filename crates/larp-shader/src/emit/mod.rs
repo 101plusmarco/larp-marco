@@ -572,38 +572,34 @@ fn emit_forms(
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
     let whole_rule = by_hash::rule(c);
-    if let crate::native::StageIo::Cs(compute) = native.io {
+    let widened = if let crate::native::StageIo::Cs(compute) = native.io {
         let mut wide = lower::escaping_execz_branches(p, st);
         wide.extend(st.wide.iter().copied());
-        if !wide.is_empty() {
-            if compute.threads.iter().product::<u32>() > (if native.wave64 { 64 } else { 32 })
-                && lower::unsafe_scalar_widening(p, &wide)
-            {
-                return Err(ShaderError::Unsupported {
-                    offset: 0,
-                    what: "a wave-wide EXECZ branch can bypass a group barrier",
-                });
-            }
-            if native.wave64
-                && host_uses_wave32()
-                && compute.threads.iter().product::<u32>() > 64
-                && wide.iter().any(|&block| block != 0)
-                && lower::branch_regions(st, true).is_none_or(|regions| {
-                    regions.iter().any(|(_, region)| wide.iter().any(|&block| region[block]))
-                })
-            {
-                return Err(ShaderError::Unsupported {
-                    offset: 0,
-                    what: "a split-wave scalar vote without group convergence",
-                });
-            }
+        let barrier_unsafe = compute.threads.iter().product::<u32>() > (if native.wave64 { 64 } else { 32 })
+            && lower::unsafe_scalar_widening(p, &wide);
+        let split_vote_unsafe = native.wave64
+            && host_uses_wave32()
+            && compute.threads.iter().product::<u32>() > 64
+            && wide.iter().any(|&block| block != 0)
+            && lower::branch_regions(st, true).is_none_or(|regions| {
+                regions.iter().any(|(_, region)| wide.iter().any(|&block| region[block]))
+            });
+        if !wide.is_empty() && !barrier_unsafe && !split_vote_unsafe && wide != st.wide {
             let exact = structure::structure_wide(p, &wide)?;
             let tracked = resource::track(p, &native.layout, native.stage, Some(&exact))?;
             #[cfg(test)]
             WIDENED.set(wide.len());
-            return emit_program(c, native, p, &exact, io, &tracked).map(|(shader, _)| shader);
+            Some((exact, tracked))
+        } else {
+            None
         }
-    }
+    } else {
+        None
+    };
+    let (st, res) = match widened.as_ref() {
+        Some((exact, tracked)) => (exact, tracked),
+        None => (st, res),
+    };
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
     // two host waves exchange them.
