@@ -6,13 +6,20 @@
 
 **larp-marco** is an independent, performance- and stability-focused fork of [LarpCity](https://github.com/larpcity/larp) (itself derived from [VIctory](https://github.com/Marvisak/VIctory) and CNF's original `larp`), a compatibility layer that runs an Xbox Series title natively on Windows from files the user supplies.
 
-A release build of **larp-marco** identifies itself as `LarpCity v1.3.0-hotfix-marco` in the window title bar and logs `larp build v1.3.0-hotfix-marco` on startup (local builds without `LARP_BUILD` show `dev`). All runtime filenames and switches remain compatible with existing Larp folders (`larp.exe`, `options.ini`, `controls.ini`, `game-dir.txt`, `data\`, `cache\`, and `LARP_*` environment variables).
+A release build of **larp-marco** identifies itself as `LarpCity v1.4.0-marco` in the window title bar and logs `larp build v1.4.0-marco` on startup (local builds without `LARP_BUILD` show `dev`). All runtime filenames and switches remain compatible with existing Larp folders (`larp.exe`, `options.ini`, `controls.ini`, `game-dir.txt`, `data\`, `cache\`, and `LARP_*` environment variables).
 
 **This repository contains no game files, code, or assets.** You must provide your own copy of the game. This project is not affiliated with or endorsed by the game's developer or publisher.
 
 ---
 
-## What's Different in `larp-marco` (v1.3.0-hotfix)
+## What's Different in `larp-marco` (v1.4.0)
+
+### New in `v1.4.0` — Runtime, Shader, GPU, Loader & HLE Overhaul
+- **Build profile, allocator & formats:** Targets `x86-64-v3` on Windows MSVC with fat LTO and single-CGU release codegen; adds RAM/Job-Object-aware `AdaptiveHeap` (tuned mimalloc on `>24 GiB`, system heap on `<=24 GiB`, `LARP_ALLOCATOR` / `LARP_MIMALLOC_TUNE`); accelerates BCPack decoding (`even_bits`, branchless `spread8`, aligned references, `anchor_mask`); adds lock-free per-present CSV frame telemetry (`LARP_FRAME_FILE`).
+- **Loader, CPU rewrite & HLE:** Static x86 console instruction rewriting (`clzero`/loops → SSE `movdqa`, `insertq`, `monitorx`/`mwaitx` → Intel `UMWAIT` or TEB polling); signature-verified `int3` deadlock recovery; MMCSS `"Pro Audio"` & FFT reverb offload pool; automatic 50 µs wait spin on `>=12` CPUs; tick-synchronized input polling; async background save writer; `MEM_RESERVE_PLACEHOLDER` low-4 GiB memory cushion; display keep-awake and process priority management.
+- **Task graph, scheduler & runtime guards:** Stranded-worker join wakeup; dynamic weighted LPT subrender phase scheduler; bounded SwissTable probe and free-list walk guards; RT specular reflection resolve/lattice fix and teardown guard; expanded FPS caps (`20`/`30`/`40`/`60`/`120`/`unlocked`, including `LARP_FRAME_RATE=unlocked`).
+- **GPU stability, visual accuracy & frame pacing:** C-level SEH driver compiler crash guard with persistent per-driver quarantine and AMD worker cap; 256-striped per-shader PSO compile/drop serialization (`LARP_SHADER_GATE`); automatic replacement-shader refusal fallback (`LARP_SHADER_REPLACE_RETRY`) and >32 KiB unread mesh-output pruning (`LARP_MESH_OUTPUT_PRUNE`); Reflex pre-tick sleep circuit breaker (`LARP_TICK_SLEEP_GUARD`); hybrid coarse-sleep + spin-wait frame pacing (`LARP_FRAME_SPIN_MARGIN`); forced anisotropic filtering (`LARP_ANISOTROPY`) with live sampler remaking; off-submit command allocator reset thread (`LARP_RETIRE_OFF_SUBMIT`); lock-free 128-slot readback ring (`LARP_READBACK_RING`); `LAYOUT_UNDEFINED` texture content preservation with submit-time prelude reconciliation (`LARP_KEEP_CONTENTS`); 3D volume texture mip slice-group addressing (`LARP_VOLUME_MIPS`); `PREFER_FAST_TRACE` TLAS & auto `MINIMIZE_MEMORY` BLAS on `< 9 GiB` VRAM GPUs; cross-queue RTAS hazard tracking; comment-insensitive shader cache digest with AMD profile keying.
+- **Shader translator & HLSL replacements (`Cache: FULL`):** Adds `CS_CloudDensityField` (`0908c3a85098c08c`, with hoisted descriptor lookups), `CS_ProjectionIteration` (`a25ed0e3d4d521ba`), and `CS_VirtualTable_SortJobs` (`b1317a69b11072be`, with unrolled scan & branchless block prefix sum); upgrades `eae3498e6553afa8` with early group exit and wave-width-independent aggregation; re-rolls depth-march loops in `191ecaed66eea3b1`; enforces `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` at build time; adds 3-op subnormal f32→f16 fallback, TGSM negated-add `cmpxchg` rewrite, DXIL single-interpolation-mode-per-row normalization, small-diamond if-conversion & speculable block chaining with phi-agreement checks, uniform PS heap index hoisting, AMD-gated shader profile, miss ray-ID guard, and `s_cbranch_execz` scalar hoisting.
 
 ### Upstream `v1.4-rc.1` Stability, GPU, Shader & Input Fixes (Tailored for `larp-marco`)
 - **Memory, pager & GPU sync stability:** Eliminated lock-held heap/slab creation and mip allocation stalls; moved descriptor/resource retirement out of hot locks; added checked page-range math, pending-block byte budgets, and lightweight TLS refusal-streak backoff in the pager; added `buffer_held` residency tracking, epoch-reserved texture events, TLS frame snapshots, `run_own` graphics fence synchronization, and unified GPU reaper byte/entry budgets.
@@ -56,11 +63,11 @@ A release build of **larp-marco** identifies itself as `LarpCity v1.3.0-hotfix-m
 
 Download from [**Releases**](https://github.com/101plusmarco/larp-marco/releases/latest):
 
-- **First-time install (`FULL` zip, ~130 MB):** `larp-marco-v1.3.0-hotfix-windows-nvidia-FULL.zip` — complete ready-to-run folder including `bin\larp.exe`, `bin\shader-replace\`, DLSS, FSR, Agility SDK (`D3D12\`), VC++ runtime DLLs, and launcher scripts.
-- **Updating an existing Larp / larp-marco folder (`UPDATE` zip, ~18 MB):** `larp-marco-v1.3.0-hotfix-windows-nvidia-UPDATE.zip` — replaces `bin\larp.exe`, `bin\shader-replace\`, and launcher scripts while preserving `options.ini`, `controls.ini`, `game-dir.txt`, `user.ps1`/`user.env`, `data\` (saves), `cache\`, and mods.
+- **First-time install (`FULL` zip, ~130 MB):** `larp-marco-v1.4.0-windows-nvidia-FULL.zip` — complete ready-to-run folder including `bin\larp.exe`, `bin\shader-replace\`, DLSS, FSR, Agility SDK (`D3D12\`), VC++ runtime DLLs, and launcher scripts.
+- **Updating an existing Larp / larp-marco folder (`UPDATE` zip, ~18 MB):** `larp-marco-v1.4.0-windows-nvidia-UPDATE.zip` — replaces `bin\larp.exe`, `bin\shader-replace\`, and launcher scripts while preserving `options.ini`, `controls.ini`, `game-dir.txt`, `user.ps1`/`user.env`, `data\` (saves), `cache\`, and mods.
 
 ### First Install Steps
-1. **Extract** `larp-marco-v1.3.0-hotfix-windows-nvidia-FULL.zip` into a new folder (not inside your game folder).
+1. **Extract** `larp-marco-v1.4.0-windows-nvidia-FULL.zip` into a new folder (not inside your game folder).
 2. **Run `configure.cmd`** once and select your unpacked game folder (containing `game_scarlett_master.exe` and `.rpf` files).
 3. **NVIDIA shader heap (once):** Open **PowerShell as Administrator** in the extracted folder and run:
    ```powershell
@@ -70,7 +77,7 @@ Download from [**Releases**](https://github.com/101plusmarco/larp-marco/releases
 4. **Laptops / hybrid GPUs:** In **Windows Settings → System → Display → Graphics**, add `bin\larp.exe` and set it to **High Performance** (dedicated GPU).
 5. **Launch** with `series-s.cmd` (recommended for 8–12 GB VRAM) or `series-x.cmd` (16 GB+ VRAM). Wait for the shader compilation counter at the top of the window to reach 100% before pressing input.
 
-> **Shader Cache Note (`v1.3.0-hotfix`):** Because `v1.3.0-hotfix` updates runtime DXIL codegen and replacement shaders (`Cache: FULL`), the first launch rebuilds translated shaders once automatically while reusing driver PSO blobs for unchanged DXIL. **Do not delete `data\` (your saves).**
+> **Shader Cache Note (`v1.4.0`):** Because `v1.4.0` updates runtime DXIL codegen and replacement shaders (`Cache: FULL`), the first launch rebuilds translated shaders once automatically while reusing driver PSO blobs for unchanged DXIL. **Do not delete `data\` (your saves).**
 
 ### In-Game Hotkeys
 
@@ -113,7 +120,7 @@ Review the archive for any personal paths or settings, then attach `logs\larp-lo
 Requirements: Windows 10/11 x64, Rust (`stable`), Visual Studio C++ Build Tools (MSVC), and Windows 10/11 SDK (`dxc.exe`).
 
 ```powershell
-$env:LARP_BUILD = 'v1.3.0-hotfix-marco'
+$env:LARP_BUILD = 'v1.4.0-marco'
 cargo test --workspace
 cargo build --release -p larp
 ```
