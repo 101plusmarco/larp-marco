@@ -465,6 +465,26 @@ fn stripped_gone_of(h: u64) -> bool {
     STRIPPED_GONE.contains(&h)
 }
 
+/// Miss ray-ID read guard entry: screens listed 2D texture loads against the
+/// ray-ID texture (`id_read`) holding `miss` (`0xFFFFFFFF`).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RayIdReads {
+    pub id_read: usize,
+    pub miss: u32,
+    pub reads: &'static [usize],
+}
+
+const RAY_ID_READS: &[(u64, RayIdReads)] = include!("by_hash/ray_id_reads.rs");
+
+/// The miss ray-ID guard entry for the program currently being emitted, if enabled.
+pub(super) fn ray_id_reads() -> Option<RayIdReads> {
+    if !super::lower::ray_id_reads::on() {
+        return None;
+    }
+    let h = current_hash();
+    RAY_ID_READS.iter().find(|e| e.0 == h).map(|e| e.1)
+}
+
 /// The hash `c` is known by, as a number (its 16 hex digits).
 pub(crate) fn has_code_patch(code: &[u8]) -> bool {
     code_rules(code).next().is_some()
@@ -697,6 +717,13 @@ fn rules_digest_with_scoped(
     }
     if stripped_gone_of(h) {
         push_tag!(6);
+        any = true;
+    }
+    if let Some((_, entry)) = RAY_ID_READS.iter().find(|e| e.0 == h) {
+        push_tag!(18);
+        f.usize(entry.id_read);
+        f.u32(entry.miss);
+        f.list(entry.reads, |f, &off| f.usize(off));
         any = true;
     }
     // (tag 7 + tag 11 for scoped `emit/rayquery.rs` and `emit/sites/plan.rs`)

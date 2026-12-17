@@ -24,6 +24,8 @@
 //! - [`thread_name`]: names this thread in the profiler;
 //!   [`title_thread_name`] only if it has no name yet.
 
+pub mod frame_file;
+
 #[cfg(feature = "tracy")]
 #[doc(hidden)]
 pub use tracy_client as __client;

@@ -97,6 +97,7 @@
 //!   It binds nothing.
 
 mod alike;
+mod amd;
 mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
@@ -110,6 +111,8 @@ mod counted;
 pub mod host;
 mod lower;
 mod made;
+mod mesh_prune;
+mod out_rows;
 mod own_bits;
 mod rect;
 mod sampler;
@@ -117,6 +120,12 @@ mod shader;
 mod threading;
 pub mod validator;
 mod wave;
+
+pub use amd::{AmdProfile, amd_profile, set_amd_profile};
+pub use mesh_prune::{
+    MESH_OUTPUT_PRUNE, OutputPrune, mesh_output_limit, mesh_output_prune, mesh_output_size,
+    unread_outputs, with_pruned_outputs,
+};
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
@@ -333,6 +342,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let native = translated_program(&c)?;
     let p = crate::spill::build(&native)?;
+    let p = crate::wave_skip::applied(p, native.stage);
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
     // form does not translate.
     if let Some(q) = sites::substituted(&c, &native, &p) {
@@ -1095,6 +1105,9 @@ fn emit_program(
     prims.retain(|e| !matches!(e.kind, 10 | 30));
     for e in &mut prims {
         e.interp = 1;
+    }
+    if !pixel && out_rows::interp_rows() {
+        out_rows::one_mode_per_row(&mut outputs);
     }
     // A mesh group's id arrives multiplied by max(threads, vertices,
     // primitives) (the code divides by that); the thread count is in PSV0

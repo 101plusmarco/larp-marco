@@ -496,6 +496,7 @@ struct Container {
     name: String,
     dir: PathBuf,
 }
+#[derive(Clone)]
 struct Update {
     name: String,
     dir: PathBuf,
@@ -1158,6 +1159,7 @@ extern "system" fn read_blobs(
     size: usize,
     out: *mut u8,
 ) -> HRESULT {
+    flush_updates();
     let Some(c) = get(container) else {
         return E_INVALIDARG;
     };
@@ -1188,6 +1190,7 @@ extern "system" fn read_async(
     count: u32,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    flush_updates();
     let result = match get(container) {
         Some(c) => read(c, names(blob_names, count)).and_then(|blobs| layout(&blobs, 0)),
         None => Err(E_INVALIDARG),
@@ -1291,8 +1294,83 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
     }
 }
 
+/// Dedicated background save-writer thread (`larp-save`) so `XGameSaveSubmitUpdateAsync`
+/// disk flushes (`sync_all`) do not hitch the main simulation thread.
+static SAVE_WRITER: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<Box<dyn FnOnce() + Send>>>> =
+    std::sync::OnceLock::new();
+
+fn background_saves_enabled() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on_default_true("LARP_SAVE_BACKGROUND");
+        tracing::info!(
+            on,
+            "game save: async background save writer (LARP_SAVE_BACKGROUND=0 disables)"
+        );
+        on
+    })
+}
+
+fn save_writer() -> Option<&'static std::sync::mpsc::SyncSender<Box<dyn FnOnce() + Send>>> {
+    SAVE_WRITER
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Box<dyn FnOnce() + Send>>(4);
+            std::thread::Builder::new()
+                .name("larp-save".into())
+                .spawn(move || {
+                    for job in rx {
+                        job();
+                    }
+                })
+                .ok()?;
+            Some(tx)
+        })
+        .as_ref()
+}
+
+/// Blocks until all queued background save commits have finished writing to disk.
+pub fn flush_updates() {
+    if let Some(Some(writer)) = SAVE_WRITER.get() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if writer
+            .send(Box::new(move || {
+                let _ = tx.send(());
+            }))
+            .is_ok()
+        {
+            let _ = rx.recv();
+        }
+    }
+}
+
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
+    let Some(update) = get(update) else {
+        return xasync::finished(block, (&raw const SUBMIT).cast(), E_INVALIDARG);
+    };
+    if background_saves_enabled()
+        && let Some(writer) = save_writer()
+    {
+        let snapshot = update.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<HRESULT>(1);
+        if writer
+            .send(Box::new(move || {
+                let hr = snapshot.submit();
+                let _ = tx.send(hr);
+            }))
+            .is_ok()
+        {
+            return xasync::pending_with(block, (&raw const SUBMIT).cast(), move || {
+                match rx.recv().unwrap_or(E_INVALIDARG) {
+                    hr if hr < 0 => Err(hr),
+                    _ => Ok(Vec::new()),
+                }
+            });
+        }
+    }
+    let hr = update.submit();
     xasync::finished(block, (&raw const SUBMIT).cast(), hr)
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {

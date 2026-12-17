@@ -12,6 +12,22 @@ thread_local! {
     pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+pub(crate) fn shader_flow() -> u32 {
+    static FLOW: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *FLOW.get_or_init(|| {
+        if larp_core::switch::on_default_true("LARP_SHADER_FLOW") {
+            super::bitcode::opt::FLOW
+        } else {
+            0
+        }
+    })
+}
+
+pub(crate) fn lds_negated_add_cas() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on_default_true("LARP_LDS_NEGATED_ADD_CAS"))
+}
+
 /// Where the shader reads its user data: `b0` in this space.
 pub const USER_DATA_SPACE: u32 = 0;
 /// Where immediate samplers are bound: `s<n>` in this space.
@@ -756,6 +772,11 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        let index = if super::amd_profile().scalar() {
+            super::amd::heap_index(self, block, index, sampler, nonuniform)
+        } else {
+            index
+        };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
@@ -849,6 +870,43 @@ impl Shader {
         self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
     }
 
+    /// Aligns unused pixel input elements sharing a row to the row's single
+    /// interpolation mode (`out_rows::one_mode_per_row` counterpart for PS inputs).
+    pub fn one_mode_per_row(&mut self) {
+        let rows: std::collections::BTreeSet<u32> = self
+            .inputs
+            .iter()
+            .filter(|e| super::out_rows::packs(e.kind))
+            .filter_map(|e| e.row)
+            .collect();
+        for r in rows {
+            let of_row = |e: &SigElement| super::out_rows::packs(e.kind) && e.row == Some(r);
+            let read: Vec<u8> = self
+                .inputs
+                .iter()
+                .filter(|e| of_row(e) && e.usage != 0)
+                .map(|e| e.interp)
+                .collect();
+            let mode = match read.split_first() {
+                Some((&m, rest)) if rest.iter().all(|&x| x == m) => m,
+                Some(_) => continue,
+                None => {
+                    let mut all = self.inputs.iter().filter(|e| of_row(e)).map(|e| e.interp);
+                    let first = all.next();
+                    if all.all(|x| Some(x) == first) {
+                        continue;
+                    }
+                    1
+                }
+            };
+            for e in self.inputs.iter_mut().filter(|e| of_row(e) && e.usage == 0) {
+                if (mode == 1 || e.comp == 9) && e.interp != mode {
+                    e.interp = mode;
+                }
+            }
+        }
+    }
+
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
@@ -856,7 +914,8 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let module = super::shader_opt() & super::bitcode::opt::MODULE;
+        let passes = if module == 0 { 0 } else { module | shader_flow() };
         if passes != 0 {
             self.m.optimise(passes);
             let used = self.m.usage();
@@ -873,6 +932,10 @@ impl Shader {
                 }
             }
         }
+        if lds_negated_add_cas() {
+            super::bitcode::lds_cas::run(&mut self.m);
+        }
+        let coherent = super::amd_profile().coherent() && super::amd::cohere(&mut self);
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -1005,6 +1068,11 @@ impl Shader {
                         Some(no),
                         None,
                     ];
+                    let ops = if coherent {
+                        super::amd::root_flags(&mut self, ops)
+                    } else {
+                        ops
+                    };
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
                         kind: 7,

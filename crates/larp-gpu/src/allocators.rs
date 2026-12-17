@@ -145,8 +145,16 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 
 /// Resets an allocator no lease and no thread holds and returns it to its
 /// owning thread's [`Home`] pool, or drops it if that thread has ended.
-/// (Nothing else can reach it: no thread takes it, no list is on it.)
+/// Runs off the submitting/recording thread on `"larp-retire"` when enabled
+/// (`LARP_RETIRE_OFF_SUBMIT`).
 fn free(pooled: Arc<Pooled>) {
+    if pooled.home.strong_count() == 0 {
+        return;
+    }
+    crate::retire::later(move || reset_and_return(pooled));
+}
+
+fn reset_and_return(pooled: Arc<Pooled>) {
     let Some(home) = pooled.home.upgrade() else {
         return;
     };

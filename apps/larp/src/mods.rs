@@ -26,15 +26,31 @@ static WINMM_PROXY: OnceLock<PathBuf> = OnceLock::new();
 fn load_library(path: &Path) -> Result<(), u32> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX, SetThreadErrorMode,
+    };
     use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
 
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut prev_mode = 0u32;
+    // Suppress modal Windows DLL-missing popups while probing user mods.
+    // SAFETY: per-thread error mode restored immediately after LoadLibraryW.
+    let changed = unsafe {
+        SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &mut prev_mode) != 0
+    };
     // SAFETY: NUL-terminated UTF-16 path.
     let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
-    if handle.is_null() {
-        Err(unsafe { GetLastError() })
+    let err = if handle.is_null() {
+        Some(unsafe { GetLastError() })
     } else {
-        Ok(())
+        None
+    };
+    if changed {
+        unsafe { SetThreadErrorMode(prev_mode, std::ptr::null_mut()) };
+    }
+    match err {
+        Some(code) => Err(code),
+        None => Ok(()),
     }
 }
 

@@ -133,27 +133,79 @@ fn last(kind: u32) -> &'static AtomicU64 {
     &LAST[(kind as usize).min(LAST.len() - 1)]
 }
 
+/// Hybrid coarse-sleep + fine spin-wait for capped frame ticks
+/// (`LARP_FRAME_SPIN_MARGIN`, microseconds, default `1500`, capped at `4000`,
+/// `0` sleeps the whole wait).
+mod deadline {
+    use std::sync::LazyLock;
+    use std::time::{Duration, Instant};
+
+    const DEFAULT_MARGIN_US: u64 = 1500;
+    const MAX_MARGIN_US: u64 = 4000;
+
+    static MARGIN: LazyLock<Duration> = LazyLock::new(|| {
+        let value = std::env::var("LARP_FRAME_SPIN_MARGIN").ok();
+        let spin = margin(value.as_deref());
+        if let Some(value) = value {
+            tracing::info!(
+                "frame pacing: LARP_FRAME_SPIN_MARGIN={value:?}, final {} us of tick wait spun",
+                spin.as_micros()
+            );
+        }
+        spin
+    });
+
+    pub(super) fn margin(value: Option<&str>) -> Duration {
+        let micros = value
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(DEFAULT_MARGIN_US, |us| us.min(MAX_MARGIN_US));
+        Duration::from_micros(micros)
+    }
+
+    pub(super) fn coarse_wait(left: Duration, margin: Duration) -> Duration {
+        left.saturating_sub(margin)
+    }
+
+    pub(super) fn wait_until(deadline: Instant, wait: Duration) {
+        if wait.is_zero() {
+            return;
+        }
+        if MARGIN.is_zero() {
+            std::thread::sleep(wait);
+            return;
+        }
+        let sleep = coarse_wait(deadline.saturating_duration_since(Instant::now()), *MARGIN);
+        if !sleep.is_zero() {
+            std::thread::sleep(sleep);
+        }
+        let spin = larp_tracy::frame_file::spin_starts();
+        while Instant::now() < deadline {
+            std::hint::spin_loop();
+        }
+        larp_tracy::frame_file::spin_ended(spin);
+    }
+}
+
 /// The next tick after now and after the last one a wait for `kind` ended
 /// on (an event happens once per tick: a wait woken a little early must not
-/// let the next one end on the same tick), and how long until it.
-fn next_tick(kind: u32) -> (u64, Duration, Duration) {
+/// let the next one end on the same tick), how long until it, and its exact
+/// deadline instant.
+fn next_tick(kind: u32) -> (u64, Duration, Duration, Instant) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
         interval: current_interval(),
         first: 0,
     });
-    let elapsed = c.start.elapsed().as_nanos();
+    let now = Instant::now();
+    let elapsed = now.saturating_duration_since(c.start).as_nanos();
     let interval = c.interval;
     let interval_ns = interval.as_nanos().max(1);
     let tick =
         (c.first + (elapsed / interval_ns + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
     let at = u128::from(tick - c.first) * interval_ns;
-    (
-        tick,
-        Duration::from_nanos(at.saturating_sub(elapsed) as u64),
-        interval,
-    )
+    let wait = Duration::from_nanos(at.saturating_sub(elapsed) as u64);
+    (tick, wait, interval, now + wait)
 }
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
@@ -170,7 +222,7 @@ pub(crate) extern "system" fn wait(
     larp_tracy::title_thread_name("title: waits for frame events");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
-    let (mut tick, mut wait, interval) = next_tick(kind);
+    let (mut tick, mut wait, interval, target) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A poll: its time is up before the clock's next tick can come.
     let _timed = crate::framewaits::call(if limit < interval {
@@ -195,7 +247,7 @@ pub(crate) extern "system" fn wait(
         TIMEOUT
     } else {
         if !wait.is_zero() {
-            std::thread::sleep(wait);
+            deadline::wait_until(target, wait);
         }
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
@@ -253,6 +305,22 @@ pub(crate) extern "system" fn statistics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spin_margin_parses_caps_and_computes_coarse_wait() {
+        let us = Duration::from_micros;
+        assert_eq!(deadline::margin(None), us(1500));
+        assert_eq!(deadline::margin(Some("0")), Duration::ZERO);
+        assert_eq!(deadline::margin(Some("750")), us(750));
+        assert_eq!(deadline::margin(Some("99999")), us(4000));
+        assert_eq!(deadline::margin(Some("invalid")), us(1500));
+        for hz in [30u32, 40, 60] {
+            let period = Duration::from_secs(1) / hz;
+            assert_eq!(period - deadline::coarse_wait(period, us(1500)), us(1500));
+            assert_eq!(deadline::coarse_wait(period, Duration::ZERO), period);
+        }
+        assert_eq!(deadline::coarse_wait(us(200), us(1500)), Duration::ZERO);
+    }
 
     #[test]
     fn the_cap_paces_in_place_of_a_stale_interval() {

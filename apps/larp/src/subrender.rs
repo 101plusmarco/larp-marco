@@ -535,7 +535,9 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     });
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
-    original(list, b, c, d)
+    let result = original(list, b, c, d);
+    crate::phase_sched::set_held_wakes();
+    result
 }
 
 /// The function of `reset` as it was.
@@ -719,10 +721,15 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 }
 
 /// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
+/// `LARP_SUBRENDER_WORKERS` asks for, else `processors / 2` clamped to `6..=most`.
 fn asked(most: usize) -> Option<usize> {
     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
-        return (most > BUILT).then_some(most);
+        if most <= BUILT {
+            return None;
+        }
+        let cpus = std::thread::available_parallelism().map_or(16, std::num::NonZeroUsize::get);
+        let auto = (cpus / 2).clamp(BUILT + 1, most);
+        return Some(auto);
     };
     match text.trim().parse::<usize>() {
         Ok(n) if n == BUILT => None,
@@ -778,12 +785,19 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         }
     }
 
-    match place(s, base, tls, threads) {
-        Ok(replayed) => tracing::info!(
-            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
-        ),
-        Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
-    }
+    let active = match place(s, base, tls, threads) {
+        Ok(replayed) => {
+            tracing::info!(
+                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
+            );
+            threads
+        }
+        Err(e) => {
+            tracing::warn!("recording threads: {e}; the title keeps its {BUILT}");
+            BUILT
+        }
+    };
+    crate::phase_sched::install(blake3_hex, base, active, RUN_PHASES.load(Ordering::Acquire) != 0);
 }
 
 /// Steps 3 to 5, the count last: with any of them missing the title keeps

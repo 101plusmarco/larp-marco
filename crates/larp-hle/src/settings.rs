@@ -328,12 +328,14 @@ fn env_with(
                 .map(|c| c.value)
                 .or_else(|| t.parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v)))
         }
-        Target::Field { .. } => text
-            .trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|r| (1..=1000).contains(r))
-            .map(f64::from),
+        Target::Field { .. } => {
+            let t = text.trim();
+            s.choices
+                .iter()
+                .find(|c| c.text.eq_ignore_ascii_case(t))
+                .map(|c| c.value)
+                .or_else(|| t.parse::<u32>().ok().filter(|r| (1..=1000).contains(r)).map(f64::from))
+        }
         // One of the option's own values, by its text, or its number; off
         // (`off` or `0`) also leaves the title's upscaler unhooked
         // (`larp_gpu::dlss::wanted`).

@@ -455,6 +455,18 @@ pub(crate) fn removal_note() -> String {
     text
 }
 
+/// The longest-running driver pipeline creation call currently in flight,
+/// returning `(elapsed_us, description)` if any call is active.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn longest_call() -> Option<(u64, String)> {
+    let now = crate::host::now_us();
+    let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+    calls
+        .iter()
+        .map(|(_, what, name, since)| (now.saturating_sub(*since), format!("{what} of {name}")))
+        .max_by_key(|(us, _)| *us)
+}
+
 /// A pipeline's name on disk: the hash of what its host
 /// description holds.
 pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {

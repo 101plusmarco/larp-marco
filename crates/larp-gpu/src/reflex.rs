@@ -382,12 +382,54 @@ fn sleep_enabled() -> bool {
     })
 }
 
+/// Pre-tick Reflex sleep circuit breaker (`LARP_TICK_SLEEP_GUARD`, default ON).
+/// If 3 consecutive pre-tick Reflex sleeps exceed 250 ms, disables further
+/// pre-tick sleeps for the remainder of the run while keeping Reflex and
+/// Streamline PCL frame markers active for Frame Generation.
+mod sleep_guard {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+
+    pub(super) const LONG_US: u64 = 250_000;
+    pub(super) const LIMIT: u32 = 3;
+
+    static RUN: AtomicU32 = AtomicU32::new(0);
+    static TRIPPED: AtomicBool = AtomicBool::new(false);
+
+    fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| larp_core::switch::on_default_true("LARP_TICK_SLEEP_GUARD"))
+    }
+
+    pub(super) fn step(run: u32, slept_us: u64) -> (u32, bool) {
+        if slept_us > LONG_US {
+            let run = run.saturating_add(1);
+            (run, run >= LIMIT)
+        } else {
+            (0, false)
+        }
+    }
+
+    pub(super) fn note(slept_us: u64) -> bool {
+        if !on() || TRIPPED.load(Relaxed) {
+            return false;
+        }
+        let (run, trip) = step(RUN.load(Relaxed), slept_us);
+        RUN.store(run, Relaxed);
+        trip && !TRIPPED.swap(true, Relaxed)
+    }
+
+    pub(super) fn tripped() -> bool {
+        TRIPPED.load(Relaxed)
+    }
+}
+
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
     let Some(api) = api() else { return };
     let frame = number();
-    if sleep_enabled() {
+    if sleep_enabled() && !sleep_guard::tripped() {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let refused = if api.streamline {
@@ -399,7 +441,15 @@ pub fn tick_begin() {
         if refused {
             REFUSED.fetch_add(1, Relaxed);
         }
-        slept(before.elapsed().as_micros() as u64);
+        let elapsed_us = before.elapsed().as_micros() as u64;
+        slept(elapsed_us);
+        if sleep_guard::note(elapsed_us) {
+            tracing::warn!(
+                consecutive = sleep_guard::LIMIT,
+                threshold_ms = sleep_guard::LONG_US / 1000,
+                "Reflex: pre-tick sleep stalled consecutively; disabling further pre-tick sleeps while keeping PCL markers active (LARP_TICK_SLEEP_GUARD=0 to disable guard)"
+            );
+        }
     }
     TICK.store(frame, Relaxed);
     mark(api, frame, Kind::SimulationStart);
@@ -566,7 +616,23 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_sleep_enabled;
+    use super::{parse_sleep_enabled, sleep_guard};
+
+    #[test]
+    fn sleep_guard_trips_only_on_three_consecutive_stalls() {
+        let (r, t) = sleep_guard::step(0, 300_000);
+        assert_eq!((r, t), (1, false));
+        let (r, t) = sleep_guard::step(r, 300_000);
+        assert_eq!((r, t), (2, false));
+        let (r, t) = sleep_guard::step(r, 10_000);
+        assert_eq!((r, t), (0, false), "normal sleep resets consecutive streak");
+        let (r, t) = sleep_guard::step(r, 250_001);
+        assert_eq!((r, t), (1, false));
+        let (r, t) = sleep_guard::step(r, 250_001);
+        assert_eq!((r, t), (2, false));
+        let (r, t) = sleep_guard::step(r, 250_001);
+        assert_eq!((r, t), (3, true));
+    }
 
     #[test]
     fn reflex_sleep_defaults_on_and_honors_disable_values() {

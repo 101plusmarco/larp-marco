@@ -20,6 +20,8 @@ pub fn run(
 
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
+    larp_hle::modules::lifecycle::apply_process_priority();
+    larp_gpu::heap::log_choice();
     let cfg = larp_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = larp_loader::prepare(&original)?;
@@ -58,6 +60,7 @@ pub fn run(
     if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &original_hash) {
         larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
     }
+    larp_loader::frame_watch::register(image.base(), &original_hash);
 
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
@@ -260,6 +263,10 @@ pub fn run(
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
+    crate::task_graph::install(&hash, image.base());
+    crate::view_entry::install(&hash, image.base());
+    crate::pool_walk::install(&hash, image.base());
+    crate::reflections::install(&hash, image.base(), console != Console::SeriesS);
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::spatial_audio_init(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());

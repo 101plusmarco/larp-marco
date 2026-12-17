@@ -177,9 +177,9 @@ impl Pending {
             return;
         }
         let host = || match &self.base {
-            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+            None => HostPipeline::with_replacements(&self.shaders, self.graphics.as_deref(), false),
             Some(base) => {
-                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
+                let made = HostPipeline::with_replacements(&self.shaders, base.graphics.as_deref(), true);
                 if let Some(p) = &made {
                     tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
                     #[cfg(feature = "diagnostics")]
@@ -287,7 +287,7 @@ impl Pending {
             let _ = self.made.set(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
-            drop(made);
+            super::shader_gate::release(&self.shaders, made);
         }
         {
             let (lock, done) = &DONE;
@@ -2595,6 +2595,8 @@ fn worker_count() -> (usize, usize) {
         Some(n) => (n, n),
         None => (default, hold_workers_for(logical, ram_gib)),
     };
+    let workers = super::guard::workers_for_card(workers);
+    let while_held = super::guard::workers_for_card(while_held);
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
 }
@@ -3570,6 +3572,7 @@ mod tests {
             hash: name.to_owned(),
             container: Default::default(),
             translated: OnceLock::new(),
+            original: OnceLock::new(),
             quad: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
@@ -3600,6 +3603,7 @@ mod tests {
             hash: name.to_owned(),
             container: Default::default(),
             translated: OnceLock::new(),
+            original: OnceLock::new(),
             quad: OnceLock::new(),
         })
     }

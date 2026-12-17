@@ -6,6 +6,7 @@
 //! * [`logging`]: one tracing setup for all binaries.
 //! * [`runinfo`]: facts about the run that the log's summaries repeat.
 
+pub mod code_only;
 pub mod config;
 pub mod i18n;
 pub mod logging;

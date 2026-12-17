@@ -3476,15 +3476,38 @@ fn create() -> windows::core::Result<Host> {
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen;
         // `LARP_HOST_FLOAT` only acts there too.
-        let nvidia = adapter
-            .as_ref()
-            .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| d.VendorId == 0x10de);
+        let adapter_desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
+        let nvidia = adapter_desc.as_ref().is_some_and(|d| d.VendorId == 0x10de);
+        let amd = adapter_desc.as_ref().is_some_and(|d| {
+            let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+            amd_adapter(d.VendorId, &String::from_utf16_lossy(&d.Description[..end]))
+        });
         larp_shader::emit::set_host_nvidia(nvidia);
         if nvidia && larp_shader::emit::host_float_bits() != 0 {
             tracing::info!(
                 bits = larp_shader::emit::host_float_bits(),
                 "NVIDIA float forms enabled (LARP_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
+            );
+        }
+        let (vendor_id, device_id) = adapter_desc
+            .as_ref()
+            .map_or((0, 0), |d| (d.VendorId, d.DeviceId));
+        let amd_profile = if amd {
+            larp_shader::emit::AmdProfile::select(
+                vendor_id,
+                device_id,
+                larp_core::switch::on_default_true("LARP_AMD_SCALAR_HEAP"),
+                larp_core::switch::on_default_true("LARP_AMD_LEAVE"),
+                larp_core::switch::on_default_true("LARP_AMD_COHERENT_UAV"),
+            )
+        } else {
+            larp_shader::emit::AmdProfile::default()
+        };
+        larp_shader::emit::set_amd_profile(amd_profile);
+        if amd_profile.key() != 0 {
+            tracing::info!(
+                bits = amd_profile.key(),
+                "AMD shader profile enabled"
             );
         }
         if native {
@@ -3826,6 +3849,10 @@ pub(crate) struct HostList {
     /// prelude: the scratch chunk and the offset in it, the host copy and
     /// the offset in its buffer, the bytes.
     card_fills: Mutex<Vec<(ID3D12Resource, u64, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>>,
+    /// Subresource layout assumptions recorded when `LAYOUT_UNDEFINED` barriers
+    /// were rewritten at record time (`crate::keep_contents`); reconciled
+    /// against actual submit-time layouts in [`HostList::prelude`].
+    kept_starts: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32, u32)>>,
     /// With [`copy_late`]: the ranges of host copies this submission's
     /// card copies write (copy, address, bytes), declared as shaders'
     /// writes are (`Step::GpuWrite`) so that the flight's landing puts
@@ -8466,6 +8493,7 @@ impl Host {
                 repeat: std::sync::atomic::AtomicU8::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 card_fills: Mutex::default(),
+                kept_starts: Mutex::default(),
                 card_declared: Mutex::default(),
                 card_closed: Mutex::default(),
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
@@ -9291,7 +9319,7 @@ impl Host {
                     Upload {
                         dst: usize,
                         buffer: &'a ID3D12Resource,
-                        copies: &'a [(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+                        copies: &'a [(u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
                     },
                     Copy {
                         src: usize,
@@ -9312,7 +9340,7 @@ impl Host {
                     for copy in wave_copies.drain(..) {
                         match copy {
                             WaveCopy::Upload { dst, buffer, copies } => {
-                                for &(subresource, footprint) in copies {
+                                for &(subresource, z, footprint) in copies {
                                     let to = D3D12_TEXTURE_COPY_LOCATION {
                                         pResource: std::mem::transmute_copy(&seen[dst].texture),
                                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -9323,7 +9351,7 @@ impl Host {
                                         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                                         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
                                     };
-                                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                    list.CopyTextureRegion(&to, 0, 0, z, &from, None);
                                 }
                             }
                             WaveCopy::Copy { src, dst, subresources } => {
@@ -10123,7 +10151,8 @@ impl Host {
             };
         }
         let o = own.as_mut()?;
-        let buffer = self.read_back_buffer(Pool::ReadBack, total)?;
+        let (buffer, ring_slot) = crate::read_back_ring::destination(self, total)?;
+        let base_offset = ring_slot.as_ref().map_or(0, crate::read_back_ring::Slot::offset);
         o.sent += 1;
         let ((allocator, list), fence, event, sent) = (&o.list, &o.fence, o.event, o.sent);
         // SAFETY: the list's last run was waited for under this lock; a live
@@ -10134,10 +10163,12 @@ impl Host {
                 allocator.Reset()?;
                 list.Reset(allocator, None)?;
                 for (sub, footprint) in parts {
+                    let mut placed = *footprint;
+                    placed.Offset += base_offset;
                     let to = D3D12_TEXTURE_COPY_LOCATION {
                         pResource: std::mem::transmute_copy(&buffer),
                         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: placed },
                     };
                     let from = D3D12_TEXTURE_COPY_LOCATION {
                         pResource: std::mem::transmute_copy(texture),
@@ -10161,6 +10192,9 @@ impl Host {
         if let Err(e) = ran {
             tracing::warn!(error = %e, "mips: a level could not be read back from the card");
             return None;
+        }
+        if let Some(slot) = ring_slot {
+            return slot.read_bytes(total as usize);
         }
         let mut data = std::ptr::null_mut();
         let read = D3D12_RANGE { Begin: 0, End: total as usize };
@@ -10981,6 +11015,7 @@ impl Host {
         lists: &[Option<ID3D12CommandList>],
         ends: &[usize],
     ) -> windows::core::Result<(Vec<u64>, u64)> {
+        let _submitting = crate::retire::submitting();
         let mut marks = Vec::with_capacity(ends.len());
         let mut start = 0;
         for &end in ends {
@@ -12754,6 +12789,7 @@ impl HostList {
         self.zones.reset();
         self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.kept_starts.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
@@ -12899,6 +12935,39 @@ impl HostList {
             named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
         }
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
+    }
+
+    /// Prior barrier layout entries recorded for `copy` in this list so far.
+    pub(crate) fn stated_of(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Vec<([u32; 6], u32)> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(c, _, _)| std::sync::Arc::ptr_eq(c, copy))
+            .map(|(_, sub, layout)| (*sub, *layout))
+            .collect()
+    }
+
+    /// Whether `copy` has already been referenced by commands on this list.
+    pub(crate) fn used_texture(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> bool {
+        let key = std::sync::Arc::as_ptr(copy) as usize;
+        self.named.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&key)
+    }
+
+    /// Records a start-of-list layout assumption for `copy` so [`Self::prelude`]
+    /// reconciles it at submit time if an earlier submitted list left `copy` in
+    /// a different layout.
+    pub(crate) fn kept_from_start(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        sub: [u32; 6],
+        layout: u32,
+        flags: u32,
+    ) {
+        self.kept_starts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((copy.clone(), sub, layout, flags));
     }
 
     /// The list is submitted, in the title's order: its textures are in
@@ -13086,8 +13155,14 @@ impl HostList {
     fn prelude(&self, noted: &mut PreludeNotes) -> Option<ID3D12CommandList> {
         let _zone = larp_tracy::zone!("list prelude");
         let fills = std::mem::take(&mut *self.card_fills.lock().unwrap_or_else(|e| e.into_inner()));
+        let starts = std::mem::take(&mut *self.kept_starts.lock().unwrap_or_else(|e| e.into_inner()));
+        let keep_barriers = if starts.is_empty() {
+            Vec::new()
+        } else {
+            crate::keep_contents::ahead(&starts)
+        };
         noted.read.extend(fills.iter().map(|(_, _, shadow, _, _)| std::sync::Arc::as_ptr(shadow) as usize));
-        if fills.is_empty() {
+        if fills.is_empty() && keep_barriers.is_empty() {
             return None;
         }
         let Some(list) = self.prelude.get_or_init(|| host().and_then(|h| h.prelude_list())).as_ref() else {
@@ -13099,27 +13174,32 @@ impl HostList {
         let recorded = unsafe {
             self.open_side(LEASE_PRELUDE, list).and_then(|()| {
                 crate::cardzones::layer(list, false, "layer: preludes");
-                // Behind what the flights' shaders wrote to the copies,
-                // into the scratch (a GPU upload heap's buffer, in the
-                // common state, taken to the copy state by the copy),
-                // which the list's draws then read.
-                FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
-                let uavs = unique_uav_barriers(fills.iter().map(|(_, _, shadow, _, _)| &shadow.buffer));
-                if !uavs.is_empty() {
-                    list.ResourceBarrier(&uavs);
+                if !keep_barriers.is_empty() {
+                    crate::barriers::record_textures(list, &keep_barriers);
                 }
-                let mut chunks: Vec<&ID3D12Resource> = Vec::new();
-                for (chunk, at, shadow, from, len) in &fills {
-                    list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
-                    if !chunks.iter().any(|c| c.as_raw() == chunk.as_raw()) {
-                        chunks.push(chunk);
+                if !fills.is_empty() {
+                    // Behind what the flights' shaders wrote to the copies,
+                    // into the scratch (a GPU upload heap's buffer, in the
+                    // common state, taken to the copy state by the copy),
+                    // which the list's draws then read.
+                    FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
+                    let uavs = unique_uav_barriers(fills.iter().map(|(_, _, shadow, _, _)| &shadow.buffer));
+                    if !uavs.is_empty() {
+                        list.ResourceBarrier(&uavs);
                     }
+                    let mut chunks: Vec<&ID3D12Resource> = Vec::new();
+                    for (chunk, at, shadow, from, len) in &fills {
+                        list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
+                        if !chunks.iter().any(|c| c.as_raw() == chunk.as_raw()) {
+                            chunks.push(chunk);
+                        }
+                    }
+                    let read: Vec<D3D12_RESOURCE_BARRIER> = chunks
+                        .iter()
+                        .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ))
+                        .collect();
+                    list.ResourceBarrier(&read);
                 }
-                let read: Vec<D3D12_RESOURCE_BARRIER> = chunks
-                    .iter()
-                    .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ))
-                    .collect();
-                list.ResourceBarrier(&read);
                 crate::cardzones::layer_close(list);
                 list.Close()
             })
@@ -13130,6 +13210,7 @@ impl HostList {
         self.closed_side(LEASE_PRELUDE);
         // The copies are held by the list's steps until it is reset.
         drop(fills);
+        drop(starts);
         list.cast().ok()
     }
 
@@ -18782,6 +18863,8 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
 pub(crate) fn presented(result: windows::core::HRESULT) -> bool {
     if took(result) {
         crate::overlay::perf::presented();
+        crate::anisotropy::presented();
+        let _ = larp_tracy::frame_file::presenting(0, false, |_, _, _, _| {}, || None);
         return true;
     }
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
@@ -18800,6 +18883,29 @@ pub(crate) fn presented(result: windows::core::HRESULT) -> bool {
 /// Whether a Present with this result took the picture ([`presented`]).
 fn took(result: windows::core::HRESULT) -> bool {
     result.0 == 0
+}
+
+/// Active adapter `(vendor_id, device_id, driver_version)` if the host device
+/// is initialized.
+pub(crate) fn adapter_pci_and_driver() -> (u32, u32, Option<u64>) {
+    HOST.get()
+        .and_then(Option::as_ref)
+        .map_or((0, 0, None), Host::adapter_pci_and_driver_inner)
+}
+
+/// Compact ASCII tag identifying the active adapter and driver version (for
+/// per-driver pipeline quarantine entries).
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn adapter_driver_tag() -> Option<String> {
+    let (vendor, device, driver) = adapter_pci_and_driver();
+    if vendor == 0 {
+        return None;
+    }
+    let drv = driver.map_or_else(
+        || "unknown".to_owned(),
+        |v| format!("{}.{}.{}.{}", v >> 48, (v >> 32) & 0xffff, (v >> 16) & 0xffff, v & 0xffff),
+    );
+    Some(format!("{vendor:04x}-{device:04x}-{drv}"))
 }
 
 #[cfg(test)]
@@ -18897,6 +19003,20 @@ impl Host {
             self.log_video_memory("right after that change");
         }
         Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+    }
+
+    /// The active adapter's `(vendor_id, device_id, driver_version)` tuple.
+    pub(crate) fn adapter_pci_and_driver_inner(&self) -> (u32, u32, Option<u64>) {
+        let Some(adapter) = self.adapter.as_ref() else {
+            return (0, 0, None);
+        };
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            return (0, 0, None);
+        };
+        let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
+            .ok()
+            .map(|v| v as u64);
+        (desc.VendorId, desc.DeviceId, driver)
     }
 
     /// The host adapter's dedicated video memory in bytes (its physical
@@ -21186,6 +21306,7 @@ pub(crate) mod pix_test_support {
             repeat: std::sync::atomic::AtomicU8::new(0),
             hudless: std::sync::atomic::AtomicU64::new(0),
             card_fills: Mutex::default(),
+            kept_starts: Mutex::default(),
             card_declared: Mutex::default(),
             card_closed: Mutex::default(),
             id: std::sync::atomic::AtomicU64::new(fresh_id()),

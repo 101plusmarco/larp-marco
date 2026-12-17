@@ -104,7 +104,7 @@ pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
 pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
-const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
+pub(crate) const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
@@ -200,9 +200,9 @@ pub(crate) struct Texture {
     pub(crate) sync: [u32; 2],
     pub(crate) access: [u32; 2],
     pub(crate) layout: [u32; 2],
-    resource: *mut core::ffi::c_void,
+    pub(crate) resource: *mut core::ffi::c_void,
     pub(crate) sub: [u32; 6],
-    flags: u32,
+    pub(crate) flags: u32,
 }
 
 /// Every subresource of a texture, as a barrier's range.
@@ -600,6 +600,8 @@ pub(crate) struct Read {
     /// (`crate::host::HostList::stated`): its place in `copies`, and
     /// whether the entry goes to a layout the title writes it in.
     says: Vec<(usize, bool)>,
+    /// Per-texture-barrier candidacy for `LAYOUT_UNDEFINED` content preservation.
+    candidates: Vec<crate::keep_contents::Candidate>,
     /// The entries that take a depth texture with a colour twin into
     /// UNORDERED_ACCESS (true) or out of it: the texture's place in
     /// `copies`, its twin and the entry's subresource range. The twin is
@@ -633,6 +635,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.textures.clear();
     read.copies.clear();
     read.says.clear();
+    read.candidates.clear();
     read.twins.clear();
     read.refused = 0;
     #[cfg(feature = "diagnostics")]
@@ -821,6 +824,7 @@ impl Read {
                 self.copies.len() - 1
             }
         };
+        let has_twin = twin.is_some();
         if let Some(twin) = twin {
             // The shaders' unordered access is the twin's, a texture the
             // entry does not name: its sync and access also as a global
@@ -834,6 +838,8 @@ impl Read {
                 self.twins.push((false, at, twin, r.sub));
             }
         }
+        self.candidates
+            .push(crate::keep_contents::candidate([before.0, after.0], has_twin));
         self.textures.push(Texture {
             sync: [before.2, after.2],
             access: [before.1, after.1],
@@ -1088,6 +1094,13 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.widen();
         read.host_access();
         read.coalesce_globals();
+        crate::keep_contents::entries(
+            list,
+            &mut read.textures,
+            &read.says,
+            &read.copies,
+            &read.candidates,
+        );
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1127,6 +1140,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         // (The list holds the textures from here: `HostList::stated`.)
         read.textures.clear();
         read.copies.clear();
+        read.candidates.clear();
         read.twins.clear();
         read.orders_indirect
     })

@@ -88,6 +88,7 @@ struct NvApi {
     create_heap2: CreateHeap2Fn,
 }
 
+#[cfg(test)]
 fn parse_env_bool(value: &str) -> Option<bool> {
     larp_core::switch::known_bool(Some(std::ffi::OsStr::new(value)))
 }

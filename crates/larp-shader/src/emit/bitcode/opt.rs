@@ -50,6 +50,8 @@ use crate::emit::shader::{
     ROOT_CBV_SPACE, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, heap_view_slot,
 };
 
+mod flow;
+
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
 /// Constants folded, identities removed.
@@ -68,9 +70,15 @@ pub const FIXED: u32 = 64;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
-/// The passes over the module.
+/// Flatten small pure diamonds into branchless `select`s (`opt/flow.rs`).
+pub const FLAT: u32 = 1024;
+/// Collapse `CondBr(c, t, t)` and merge single-predecessor speculable blocks (`opt/flow.rs`).
+pub const CHAIN: u32 = 2048;
+/// Both CFG flow passes (`FLAT | CHAIN`).
+pub const FLOW: u32 = FLAT | CHAIN;
+/// The passes over the module (excluding [`FLOW`], which is controlled by `LARP_SHADER_FLOW`).
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
-/// Every pass.
+/// Every base pass.
 pub const ALL: u32 = MODULE | FIRST;
 
 /// What the instructions a module writes use, of the features a shader
@@ -520,10 +528,17 @@ impl Module {
                 }
             }
         }
+        if passes & FLOW != 0 && self.flow(passes) {
+            dead_clean = false;
+            if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+                let effects = self.effects();
+                self.merge(passes, &effects);
+            }
+        }
         if passes & DEAD != 0 {
             if !dead_clean {
-                let effects = effects.as_deref().expect("effects computed");
-                self.drop_dead_insts(effects);
+                let effects = self.effects();
+                self.drop_dead_insts(&effects);
             }
             self.drop_unused_functions();
             self.drop_unused_tables();
@@ -3757,11 +3772,8 @@ impl Module {
         }
     }
 
-    /// Keeps the instructions with an effect, the branch conditions, and what
-    /// they read, transitively; empties unreachable blocks and returns
-    /// reachability (leaving function/table cleanup to [`Self::optimise`]).
-    fn drop_dead_insts(&mut self, effects: &[Effect]) -> Vec<bool> {
-        let reached = self.reached();
+    /// Computes live instructions reachable from side effects and branch conditions.
+    pub(super) fn alive(&self, effects: &[Effect], reached: &[bool]) -> Vec<bool> {
         let mut live = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
         let mark = |live: &mut [bool], work: &mut Vec<u32>, v: V| {
@@ -3790,6 +3802,15 @@ impl Module {
                 mark(&mut live, &mut work, v)
             });
         }
+        live
+    }
+
+    /// Keeps the instructions with an effect, the branch conditions, and what
+    /// they read, transitively; empties unreachable blocks and returns
+    /// reachability (leaving function/table cleanup to [`Self::optimise`]).
+    fn drop_dead_insts(&mut self, effects: &[Effect]) -> Vec<bool> {
+        let reached = self.reached();
+        let live = self.alive(effects, &reached);
         for (b, blk) in self.blocks.iter_mut().enumerate() {
             if reached[b] {
                 blk.body.retain(|&i| live[i as usize]);

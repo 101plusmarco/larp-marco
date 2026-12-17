@@ -3,7 +3,9 @@
 // classes: 25 dwords at element s6 (stride 100) of table 1 +0x40. A later pass turns them into the list
 // offsets b8f3 writes at and the indirect group counts of the CS_ShadowRenderTiled* programs.
 //
-// Each thread adds its own tile to a group-shared counter: no wave operation, no wave-size dependence.
+// Each wave aggregates its active classes with WaveActiveBitOr / WaveActiveCountBits so each class
+// takes at most one LDS atomic per wave instead of per thread, independent of host wave width.
+// Groups whose first tile is outside the target exit before clearing LDS or synchronizing.
 // Classification matches b8f3f7979d6bbc50 (verified by tests/shadow_tile_count.rs).
 
 #include "view_heap_layout.hlsli"
@@ -29,10 +31,6 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     uint table1 = u.y;
     uint group = group_id.x + u.z;
 
-    if (t < 25u)
-        counts[t] = 0u;
-    GroupMemoryBarrierWithGroupSync();
-
     // Table 1 +0x60, constants: .x flags, .y the tile count, .z tiles in a row.
     uint ce = list_word(table1, 96u);
     bool ce_heap = (ce >> 31u) != 0u;
@@ -40,7 +38,6 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     uint4 k = cv.Load4(min(ce_heap ? (ce << 4u) : 0u, MAX_BYTE));
     uint count = k.y;
     uint width = k.z;
-    RWBuffer<uint> words = ResourceDescriptorHeap[min(list_word(table0, 1920u), NULL_SLOT)];
 
     // Table 1 +0x0: the floats at bytes 68 and 72, the picture's size.
     uint se = list_word(table1, 0u);
@@ -49,7 +46,19 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     float edge_x = asfloat(sv.Load(68u + ss));
     float edge_y = asfloat(sv.Load(72u + ss));
 
-    uint gid = (group << 10u) + t;
+    // Thread 0's tile decides whether this group writes anything; exit early as a whole group if not.
+    uint gid0 = group << 10u;
+    bool live0 = edge_x > float((gid0 % width) << 4u) && edge_y > float((gid0 / width) << 4u) && gid0 < count;
+    if (!live0)
+        return;
+
+    if (t < 25u)
+        counts[t] = 0u;
+    GroupMemoryBarrierWithGroupSync();
+
+    RWBuffer<uint> words = ResourceDescriptorHeap[min(list_word(table0, 1920u), NULL_SLOT)];
+
+    uint gid = gid0 + t;
     bool live = edge_x > float((gid % width) << 4u) && edge_y > float((gid / width) << 4u) && gid < count;
 
     uint word = live ? words[min((count << 1u) + gid, MAX_ELEMENT)] : 0u;
@@ -80,17 +89,18 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
             mask |= 1u << c1;
         }
     }
-    [unroll]
-    for (uint c = 0u; c < 25u; c += 1u)
+    uint left = WaveActiveBitOr(mask);
+    while (left != 0u)
     {
-        if ((mask & (1u << c)) != 0u)
-            InterlockedAdd(counts[c], 1u);
+        uint c = firstbitlow(left);
+        left &= left - 1u;
+        uint lanes = WaveActiveCountBits(((mask >> c) & 1u) != 0u);
+        if (WaveIsFirstLane())
+            InterlockedAdd(counts[c], lanes);
     }
     GroupMemoryBarrierWithGroupSync();
 
-    uint gid0 = group << 10u;
-    bool live0 = edge_x > float((gid0 % width) << 4u) && edge_y > float((gid0 / width) << 4u) && gid0 < count;
-    if (live0 && t < 25u)
+    if (t < 25u)
     {
         uint be = list_word(table1, 64u);
         uint bs = view_shift(be);

@@ -387,6 +387,14 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         return EXCEPTION_CONTINUE_SEARCH;
     }
 
+    // Streaming-deadlock `int3` trap at title+0x2279daa: step over when exact
+    // surrounding bytes match (`LARP_FRAME_WATCH_RESUME`, on by default).
+    if unsafe { (*pointers.ExceptionRecord).ExceptionCode } == EXCEPTION_BREAKPOINT {
+        let at = unsafe { (*pointers.ExceptionRecord).ExceptionAddress as usize };
+        if crate::frame_watch::resume(at, &mut unsafe { &mut *(*info).ContextRecord }.Rip) {
+            return -1; // EXCEPTION_CONTINUE_EXECUTION
+        }
+    }
     // an instruction of the console's CPU this one lacks: emulated, the title goes on
     // SAFETY: the system passed a non-null exception record above.
     if unsafe { (*pointers.ExceptionRecord).ExceptionCode } == EXCEPTION_ILLEGAL_INSTRUCTION {

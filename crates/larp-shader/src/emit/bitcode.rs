@@ -8,8 +8,11 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+pub(crate) mod amd;
+pub(crate) mod lds_cas;
 pub mod opt;
 mod pairs;
+pub(crate) mod sig_ids;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
@@ -427,6 +430,18 @@ impl Module {
             },
             _ => None,
         }
+    }
+
+    /// Whether `block` contains a `dx.op.*` call with `opcode`.
+    pub fn block_calls(&self, block: usize, opcode: i64) -> bool {
+        self.blocks[block].body.iter().any(|&i| {
+            matches!(
+                &self.insts[i as usize].op,
+                Op::Call(f, args)
+                    if self.funcs[*f as usize].name.starts_with("dx.op.")
+                        && args.first().and_then(|&a| self.int_value(a)) == Some(opcode)
+            )
+        })
     }
 
     /// The value of an f32 constant (unwrapping `bitcast` from `i32`); `None` for anything else.

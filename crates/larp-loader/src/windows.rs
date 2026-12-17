@@ -85,6 +85,15 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         // SAFETY: just mapped, and no title code has run.
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
     }
+    // Statically rewrite console-only CPU instructions (`clzero`, `insertq`,
+    // `monitorx`/`mwaitx`) absent on the host CPU before any title code runs.
+    let name = loaded
+        .path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("title");
+    // SAFETY: just mapped, and no title code is running yet.
+    unsafe { crate::console_rewrite::apply(loaded.base(), &loaded.info, name) };
     tracing::debug!(
         base = format_args!("{:#x}", loaded.base()),
         preferred = format_args!("{:#x}", loaded.info.image_base),

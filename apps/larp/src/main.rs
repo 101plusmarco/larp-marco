@@ -18,13 +18,18 @@ mod mips;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
+mod phase_sched;
 mod pieces;
+mod pool_walk;
 mod recommend;
+mod reflections;
 mod run;
 mod shader;
 mod startup_report;
 mod subrender;
+mod task_graph;
 mod translate;
+mod view_entry;
 mod ziplogs;
 
 use std::path::{Path, PathBuf};
@@ -50,16 +55,16 @@ use clap::{Parser, Subcommand, ValueEnum};
 /// does not promise the memory back.
 #[cfg(not(feature = "diagnostics"))]
 #[global_allocator]
-static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static HEAP: larp_gpu::AdaptiveHeap = larp_gpu::AdaptiveHeap;
 
 /// In diagnostics builds every block of ours is counted on its way to
-/// mimalloc (`larp_gpu` `copystat`'s memory lines). Only this binary's own
+/// the adaptive heap (`larp_gpu` `copystat`'s memory lines). Only this binary's own
 /// `diagnostics` feature selects it: other binaries and the tests, and a
 /// build that turns on just `larp-gpu/diagnostics` (feature unification
 /// included), leave their allocator uncounted and those counters at zero.
 #[cfg(feature = "diagnostics")]
 #[global_allocator]
-static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
+static HEAP: larp_gpu::Counting<larp_gpu::AdaptiveHeap> = larp_gpu::Counting(larp_gpu::AdaptiveHeap);
 
 #[derive(Parser)]
 #[command(

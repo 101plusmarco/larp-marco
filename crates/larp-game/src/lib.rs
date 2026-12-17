@@ -2,12 +2,17 @@
 //! identities, and the hooks we place in its code (located by per-build
 //! offsets or byte-pattern signatures).
 
+pub mod free_list;
+pub mod handle_map;
 pub mod hooks;
 pub mod mips;
+pub mod phase_queue;
 pub mod prompts;
+pub mod reflections;
 pub mod settings;
 pub mod sgd5;
 pub mod subrender;
+pub mod task_graph;
 
 /// A specific build of the title executable we know how to run.
 #[derive(Debug, Clone, Copy)]

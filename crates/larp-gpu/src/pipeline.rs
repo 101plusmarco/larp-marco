@@ -62,6 +62,10 @@ pub(crate) struct Shader {
     pub(crate) hash: String,
     container: Vec<u8>,
     translated: OnceLock<Option<Translated>>,
+    /// The original translator output retained when a replacement shader is
+    /// applied, so PSO creation can fall back if the driver refuses the
+    /// replacement.
+    original: OnceLock<Arc<Shader>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
 }
@@ -111,6 +115,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 hash: full.to_hex()[..16].to_owned(),
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
+                original: OnceLock::new(),
                 quad: OnceLock::new(),
             })
         })
@@ -180,8 +185,15 @@ impl Shader {
                 // output.
                 match &mut done {
                     Ok(t) => {
+                        let backup = (!without && crate::shader_replace::has(&self.hash, self.stage))
+                            .then(|| t.host.clone());
                         let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
                         t.replaced = applied.is_some();
+                        if t.replaced
+                            && let Some(orig) = backup
+                        {
+                            self.keep_original(t, orig);
+                        }
                         if without && applied.is_none() {
                             done = Err("it does not translate, and its replacement was refused".to_owned());
                         }
@@ -319,6 +331,38 @@ impl Shader {
             },
         )
     }
+    /// If this is a mesh shader whose output signature exceeds 32 KiB and
+    /// contains attributes unread by `ps_dxil`, returns a re-translated mesh
+    /// shader with those unread attributes pruned.
+    pub(crate) fn pruned_for_ps(&self, ps_dxil: &[u8]) -> Option<Arc<Shader>> {
+        if self.stage != "mesh" || !larp_shader::emit::mesh_output_prune() {
+            return None;
+        }
+        let base = self.translated()?;
+        if base.replaced {
+            return None;
+        }
+        let prune = larp_shader::emit::unread_outputs(&self.container, &base.host.dxil, ps_dxil)?;
+        if prune.is_empty() {
+            return None;
+        }
+        let dropped = prune.len();
+        let prune = Arc::new(prune);
+        let translated = larp_shader::emit::with_pruned_outputs(prune, || translate(&self.container, false)).ok()?;
+        tracing::info!(
+            hash = %self.hash,
+            dropped,
+            "mesh shader: pruned unread outputs to fit within the 32 KiB D3D12 mesh output limit"
+        );
+        Some(Arc::new(Shader {
+            stage: self.stage,
+            hash: format!("{}-pruned", self.hash),
+            container: Vec::new(),
+            translated: OnceLock::from(Some(translated)),
+            original: OnceLock::new(),
+            quad: OnceLock::new(),
+        }))
+    }
 }
 
 /// The time taken to have a shader's translation (or its quad mask
@@ -393,6 +437,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         hash: format!("{}-quad-mask", first.hash),
         container: Vec::new(),
         translated,
+        original: OnceLock::new(),
         quad: OnceLock::new(),
     }))
 }
@@ -983,11 +1028,14 @@ static FUNCTIONS: Table<24> = {
 mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
+mod guard;
 pub(crate) mod host;
 mod known;
 mod make;
 mod manifest;
+mod replacement_retry;
 pub(crate) mod samplers;
+mod shader_gate;
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.

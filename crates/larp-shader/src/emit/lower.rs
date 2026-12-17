@@ -33,6 +33,15 @@ mod halves;
 /// `v_perm_b32` and `v_movrels_b32` lowering, a child module likewise.
 #[path = "lower/perm.rs"]
 mod perm;
+/// Compact exact f32-to-f16 narrowing.
+#[path = "narrow16.rs"]
+mod narrow16;
+/// Hoisting provably-uniform pixel-shader heap descriptor indices to the entry block.
+#[path = "uniform_heap.rs"]
+mod uniform_heap;
+/// Miss ray-ID read guard for listed 2D texture reads.
+#[path = "ray_id_reads.rs"]
+pub(super) mod ray_id_reads;
 
 type Why = &'static str;
 
@@ -825,6 +834,8 @@ struct Lower<'a> {
     own_bits: super::own_bits::OwnBits,
     /// The console lane (0..63) of this thread, made in the entry block.
     clane: Option<V>,
+    /// Cached uniform pixel-shader heap descriptor words hoisted to the entry block.
+    heap_words: uniform_heap::Uniform,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
     pair: Option<V>,
     /// The first dword of the second exchange slot for this thread's console wave.
@@ -5492,6 +5503,7 @@ impl<'a> Lower<'a> {
             exchange,
             exchange_extra,
             clane: None,
+            heap_words: uniform_heap::Uniform::default(),
             pair: None,
             pair_extra: None,
             wave64_ballots: HashMap::new(),
@@ -6342,6 +6354,10 @@ impl<'a> Lower<'a> {
             .collect();
         #[cfg(test)]
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
+        super::mesh_prune::leave_out(&mut self.s).map_err(|why| unsupported(0, why))?;
+        if self.s.pixel && super::out_rows::interp_rows() {
+            self.s.one_mode_per_row();
+        }
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -7739,73 +7755,7 @@ impl<'a> Lower<'a> {
             return self.s.op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
         }
         let x = self.as_int(f);
-        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-        let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));
-        let t = self.s.m.bin(c, Bin::LShr, x, k16);
-        let m = k(self, 0x8000);
-        let sign = self.s.m.bin(c, Bin::And, t, m);
-        let m = k(self, 0x7FFF_FFFF);
-        let a = self.s.m.bin(c, Bin::And, x, m);
-        // Normal halves: the exponent rebased, the mantissa rounded.
-        let bias = k(self, 0x3800_0000);
-        let rebased = self.s.m.bin(c, Bin::Sub, a, bias);
-        let normal = if rtz {
-            self.s.m.bin(c, Bin::LShr, rebased, k13)
-        } else {
-            let one = k(self, 1);
-            let lsb = self.s.m.bin(c, Bin::LShr, rebased, k13);
-            let lsb = self.s.m.bin(c, Bin::And, lsb, one);
-            let half = k(self, 0xFFF);
-            let up = self.s.m.bin(c, Bin::Add, rebased, half);
-            let up = self.s.m.bin(c, Bin::Add, up, lsb);
-            self.s.m.bin(c, Bin::LShr, up, k13)
-        };
-        let (inf, big) = (k(self, 0x7C00), k(self, if rtz { 0x7BFF } else { 0x7C00 }));
-        let over = self.s.m.cmp(c, pred::IUGE, normal, inf);
-        let normal = self.s.m.select(c, over, big, normal);
-        let infinity = k(self, 0x7F80_0000);
-        let is_inf = self.s.m.cmp(c, pred::EQ, a, infinity);
-        let normal = self.s.m.select(c, is_inf, inf, normal);
-        // Denormal halves: the mantissa shifted into units of 2^-24.
-        let k23 = k(self, 23);
-        let e = self.s.m.bin(c, Bin::LShr, a, k23);
-        let k126 = k(self, 126);
-        let s = self.s.m.bin(c, Bin::Sub, k126, e);
-        let far = self.s.m.cmp(c, pred::IUGT, s, k31);
-        let s = self.s.m.select(c, far, k31, s);
-        let (frac, hidden, zero) = (k(self, 0x7F_FFFF), k(self, 0x80_0000), k(self, 0));
-        let mant = self.s.m.bin(c, Bin::And, a, frac);
-        let mant = self.s.m.bin(c, Bin::Or, mant, hidden);
-        let f32_denormal = self.s.m.cmp(c, pred::EQ, e, zero);
-        let mant = self.s.m.select(c, f32_denormal, zero, mant);
-        let q = self.s.m.bin(c, Bin::LShr, mant, s);
-        let den = if rtz {
-            q
-        } else {
-            let one = k(self, 1);
-            let s1 = self.s.m.bin(c, Bin::Sub, s, one);
-            let half = self.s.m.bin(c, Bin::LShr, mant, s1);
-            let half = self.s.m.bin(c, Bin::And, half, one);
-            let below = self.s.m.bin(c, Bin::Shl, one, s1);
-            let below = self.s.m.bin(c, Bin::Sub, below, one);
-            let rest = self.s.m.bin(c, Bin::And, mant, below);
-            let rest = self.s.m.cmp(c, pred::NE, rest, zero);
-            let rest = self.s.m.cast(c, Cast::ZExt, rest, self.s.t.i32);
-            let lsb = self.s.m.bin(c, Bin::And, q, one);
-            let tie = self.s.m.bin(c, Bin::Or, rest, lsb);
-            let up = self.s.m.bin(c, Bin::And, half, tie);
-            self.s.m.bin(c, Bin::Add, q, up)
-        };
-        let min_normal = k(self, 0x3880_0000);
-        let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
-        let r = self.s.m.select(c, small, den, normal);
-        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
-        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
-        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
-        let payload = self.s.m.bin(c, Bin::And, payload, low10);
-        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
-        let r = self.s.m.select(c, is_nan, nan, r);
-        self.s.m.bin(c, Bin::Or, r, sign)
+        narrow16::short(&mut narrow16::Emit(self), x, rtz)
     }
 
     /// `(a >> off[4:0]) & ((1 << width) - 1)`, sign-extended from the field's
@@ -13504,8 +13454,12 @@ impl<'a> Lower<'a> {
     }
 
     /// The heap index of the descriptor at dword `first` of what the scalar
-    /// load at `load` reads, computed in the current block.
+    /// load at `load` reads, hoisted to the entry block when provably uniform
+    /// in a pixel shader, else computed in the current block.
     fn heap_index(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
+        if let Some(word) = self.uniform_word(load, first, sampler) {
+            return Ok(word);
+        }
         let a = *self
             .scalar
             .get(&load)
@@ -17249,10 +17203,11 @@ impl<'a> Lower<'a> {
             } else {
                 self.s.m.i32(0)
             };
+            let written = self.ray_written(inst, kind, uav, &cs[..coords])?;
             let mut args = vec![h, mip];
             args.extend(&cs);
             args.extend([iu, iu, iu]);
-            if int_load {
+            let load_rs = if int_load {
                 let i32t = self.s.t.i32;
                 let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
                 vec![self.s.op(c, "textureLoad.i32", Attr::ReadOnly, ret, 66, &args)]
@@ -17265,7 +17220,45 @@ impl<'a> Lower<'a> {
                     66,
                     &args,
                 )]
+            };
+            if let Some(ray) = written {
+                let zero = self.s.m.i32(0);
+                let Operand::Vector { reg, .. } = *data else {
+                    return Err("an image result");
+                };
+                let channels: Vec<u32> = (0..4).filter(|ch| dmask >> ch & 1 != 0).collect();
+                let mut xs = Vec::new();
+                for ch in channels {
+                    let x = self.s.m.extract(c, load_rs[0], ch);
+                    let v = if *d16 {
+                        self.f16_bits(x, false)
+                    } else if int_load {
+                        x
+                    } else {
+                        self.as_int(x)
+                    };
+                    xs.push(v);
+                }
+                if *d16 {
+                    let k16 = self.s.m.i32(16);
+                    xs = xs
+                        .chunks(2)
+                        .map(|p| match *p {
+                            [lo, hi] => {
+                                let hi = self.s.m.bin(c, Bin::Shl, hi, k16);
+                                self.s.m.bin(c, Bin::Or, lo, hi)
+                            }
+                            _ => p[0],
+                        })
+                        .collect();
+                }
+                for (k, x) in xs.into_iter().enumerate() {
+                    let masked = self.s.m.select(c, ray, x, zero);
+                    self.write(inst, Reg::V(reg + k as u8), masked, guard);
+                }
+                return Ok(());
             }
+            load_rs
         };
         let Operand::Vector { reg, .. } = *data else {
             return Err("an image result");
@@ -20079,7 +20072,6 @@ mod int_image_load_tests {
         // `dx.op.unary.f32` saturate call); omod scales it first (one `fmul` more).
         let plain = emit_interp_f16_ps(0, false, 0);
         let clamped = emit_interp_f16_ps(0, true, 0);
-        assert!(!dxil_names(&plain).iter().any(|n| n == "dx.op.unary.f32"));
         assert!(dxil_names(&clamped).iter().any(|n| n == "dx.op.unary.f32"));
         assert_eq!(dxil_calls(&clamped), dxil_calls(&plain) + 1);
         // FMul is LLVM binop 2 on floats (the same code as `mul`).

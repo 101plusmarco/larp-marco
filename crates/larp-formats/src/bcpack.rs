@@ -38,10 +38,14 @@ const ROUND_BYTES: usize = 8;
 /// The tables larp ships with (see [`Tables::parse`]).
 const BUILTIN: &[u8] = include_bytes!("bcpack-tables.bin");
 
-/// What decides this decoder's output: its source and its tables. The
+/// Output epoch for the decoder cache key: bump only when decoded block
+/// bytes change, so refactors or comment edits do not invalidate the cache.
+const OUTPUT_EPOCH: &[u8] = include_bytes!("bcpack-epoch.txt");
+
+/// What decides this decoder's output: its output epoch and its tables. The
 /// storage module's store of decoded results is valid only for the decoder
 /// that filled it, and is emptied when either changes.
-pub const IDENTITY: [&[u8]; 2] = [include_bytes!("bcpack.rs"), BUILTIN];
+pub const IDENTITY: [&[u8]; 2] = [OUTPUT_EPOCH, BUILTIN];
 
 /// Bytes of the table file (see [`Tables::parse`]).
 pub const TABLES_SIZE: usize = MODELS * BUCKETS * 2
@@ -724,26 +728,43 @@ fn bc5_pack(v: &Plain, out: &mut [u8]) {
     bc4_alpha(v.ep[2], v.ep[3], &v.ix[16..], &mut out[8..]);
 }
 
+#[inline]
+fn even_bits(v: u8) -> u8 {
+    (v & 1) | ((v >> 1) & 2) | ((v >> 2) & 4) | ((v >> 3) & 8)
+}
+
 /// A byte's even and odd bits as two zigzag-coded 4-bit residuals.
+#[inline]
 fn nibbles(b: u8, odd_first: bool) -> [i16; 2] {
-    let half = |v: u8| (0..4).fold(0u8, |acc, k| acc | (v >> (2 * k) & 1) << k);
     let z = |u: u8| i16::from(u >> 1) ^ -i16::from(u & 1);
-    let (even, odd) = (z(half(b)), z(half(b >> 1)));
+    let (even, odd) = (z(even_bits(b)), z(even_bits(b >> 1)));
     if odd_first { [odd, even] } else { [even, odd] }
 }
 
-/// Index residual plus reference, both left-aligned to 16 bits at their own
-/// widths, back to `bits` bits (signed).
-fn add_index(cur: i16, bits: u8, refv: i16, ref_bits: u8) -> i16 {
-    let up = |v: i16, b: u8| {
-        if b == 0 || b > 16 {
-            0
-        } else {
-            (v as u16) << (16 - b)
-        }
-    };
-    let sum = up(cur, bits).wrapping_add(up(refv, ref_bits)) as i16;
-    if bits == 0 { 0 } else { sum >> (16 - bits) }
+/// Pre-shift a 16-pixel reference index array left to 16 bits once per block.
+#[inline]
+fn aligned_reference(indices: [i16; 16], ref_bits: u8) -> [u16; 16] {
+    if (1..=16).contains(&ref_bits) {
+        let shift = 16 - ref_bits;
+        indices.map(|v| (v as u16) << shift)
+    } else {
+        [0; 16]
+    }
+}
+
+/// Add a residual to a pre-aligned 16-bit reference index.
+#[inline]
+fn add_aligned(cur: i16, shift: u8, base: u16) -> i16 {
+    (((cur as u16) << shift).wrapping_add(base) as i16) >> shift
+}
+
+/// Spread 8 bits into the even bit positions of a `u16` (branchless).
+#[inline]
+fn spread8(v: u8) -> u16 {
+    let x = u16::from(v);
+    let x = (x | (x << 4)) & 0x0F0F;
+    let x = (x | (x << 2)) & 0x3333;
+    (x | (x << 1)) & 0x5555
 }
 
 /// Little-endian bit writer for one 128-bit block.
@@ -899,13 +920,15 @@ fn bc7<'a>(
             if bits[set] == 0 {
                 continue;
             }
+            let shift = 16 - bits[set];
+            let base = aligned_reference(rx.ix[set], rx.bits[set]);
+            let dst = &mut ix.ix[set];
             for (k, o) in offsets.into_iter().enumerate() {
                 for (b, &byte) in s[o..o + 2].iter().enumerate() {
-                    let pair = nibbles(byte, k < 3);
-                    for (h, &v) in pair.iter().enumerate() {
-                        let p = 4 * k + 2 * b + h;
-                        ix.ix[set][p] = add_index(v, bits[set], rx.ix[set][p], rx.bits[set]);
-                    }
+                    let [v0, v1] = nibbles(byte, k < 3);
+                    let p = 4 * k + 2 * b;
+                    dst[p] = add_aligned(v0, shift, base[p]);
+                    dst[p + 1] = add_aligned(v1, shift, base[p + 1]);
                 }
             }
         }
@@ -954,15 +977,17 @@ fn bc7_pack(ep: &Bc7Ep, ix: &Bc7Ix, prec: [u8; 4], out: &mut [u8]) {
         m if pbits(m) => (0..ends).for_each(|e| w.put(field(e / 2, e % 2, prec[0]) & 1, 1)),
         _ => {}
     }
-    let anchors: &[u8] = match subsets {
-        2 => &[0, ANCHOR2[part]],
-        3 => &[0, ANCHOR3A[part], ANCHOR3B[part]],
-        _ => &[0],
-    };
+    let bit = |pixel: u8| 1u32.checked_shl(u32::from(pixel)).unwrap_or(0);
+    let anchor_mask: u32 = 1
+        | match subsets {
+            2 => bit(ANCHOR2[part]),
+            3 => bit(ANCHOR3A[part]) | bit(ANCHOR3B[part]),
+            _ => 0,
+        };
     let mut indices = |set: usize| {
-        let bits = ix.bits[set];
+        let bits = u32::from(ix.bits[set]);
         for (p, &v) in ix.ix[set].iter().enumerate() {
-            let n = u32::from(bits) - u32::from(anchors.contains(&(p as u8)));
+            let n = bits - ((anchor_mask >> p) & 1);
             w.put(u64::from(v as u16), n);
         }
     };
@@ -1139,11 +1164,7 @@ fn bc6<'a>(
         },
     );
     let z = |v: u16| (v >> 1) ^ (v & 1).wrapping_neg();
-    let wide = |a: u8, b: u8| {
-        (0..8).fold(0u16, |acc, k| {
-            acc | u16::from(a >> k & 1) << (2 * k) | u16::from(b >> k & 1) << (2 * k + 1)
-        })
-    };
+    let wide = |a: u8, b: u8| spread8(a) | (spread8(b) << 1);
     for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, true);
         let mode = s[30].wrapping_add(1);
@@ -1196,11 +1217,13 @@ fn bc6<'a>(
             mode,
             ..Default::default()
         };
+        let shift_ix = 16 - bits;
+        let base = aligned_reference(rx.ix, bc6_index_bits(rx.mode));
         for k in 0..8 {
-            for (h, v) in nibbles(s[22 + k], k < 6).into_iter().enumerate() {
-                let p = 2 * k + h;
-                ix.ix[p] = add_index(v, bits, rx.ix[p], bc6_index_bits(rx.mode));
-            }
+            let [v0, v1] = nibbles(s[22 + k], k < 6);
+            let p = 2 * k;
+            ix.ix[p] = add_aligned(v0, shift_ix, base[p]);
+            ix.ix[p + 1] = add_aligned(v1, shift_ix, base[p + 1]);
         }
         history[i % HISTORY] = (ep, ix);
         // Fields: the working value has its top bit flipped.

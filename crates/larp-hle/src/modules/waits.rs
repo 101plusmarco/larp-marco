@@ -11,7 +11,7 @@ use std::hint::spin_loop;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{HANDLE, WAIT_TIMEOUT};
+use windows_sys::Win32::Foundation::{GetLastError, HANDLE, SetLastError, WAIT_FAILED, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Threading::{
     WaitForSingleObject as host_wait_for_single_object,
     WaitForSingleObjectEx as host_wait_for_single_object_ex,
@@ -39,6 +39,11 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
     });
 }
 
+/// Default spin window automatically enabled on CPUs with at least
+/// `AUTO_SPIN_MIN_CPUS` logical processors.
+const AUTO_WAIT_SPIN_US: u32 = 50;
+const AUTO_SPIN_MIN_CPUS: usize = 12;
+
 /// Maximum spin window accepted from the environment. Longer windows
 /// have already shown diminishing returns and can steal time from workers.
 const MAX_WAIT_SPIN_US: u32 = 200;
@@ -46,22 +51,47 @@ const MAX_WAIT_SPIN_US: u32 = 200;
 /// Poll cadence while the title's wait is in its short spin window.
 const WAIT_POLL_INTERVAL: Duration = Duration::from_micros(1);
 
-/// Parse the opt-in spin window, keeping malformed values and unset values off.
-fn parse_wait_spin_us(raw: Option<&str>) -> u32 {
-    raw.and_then(|value| value.trim().parse::<u32>().ok())
-        .unwrap_or(0)
-        .min(MAX_WAIT_SPIN_US)
+/// Parse the spin window: explicit `0` disables; unset auto-enables `50 us` on
+/// CPUs with `>= 12` logical processors.
+fn parse_wait_spin_us(raw: Option<&str>, logical_cpus: usize) -> u32 {
+    match raw {
+        None => {
+            if logical_cpus >= AUTO_SPIN_MIN_CPUS {
+                AUTO_WAIT_SPIN_US
+            } else {
+                0
+            }
+        }
+        Some(value) => value
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(0)
+            .min(MAX_WAIT_SPIN_US),
+    }
+}
+
+/// Remaining timeout in milliseconds after `elapsed` spin time, preserving
+/// `INFINITE` (`u32::MAX`) and never dropping a finite positive timeout to 0.
+#[inline]
+fn remaining_timeout(timeout_ms: u32, elapsed: Duration) -> u32 {
+    if timeout_ms == u32::MAX {
+        return u32::MAX;
+    }
+    let spent_ms = (elapsed.as_millis().min(u128::from(u32::MAX))) as u32;
+    timeout_ms.saturating_sub(spent_ms)
 }
 
 /// The spin window is fixed at module initialization, before title imports are resolved.
 fn wait_spin_us() -> u32 {
     static SPIN_US: OnceLock<u32> = OnceLock::new();
     *SPIN_US.get_or_init(|| {
+        let logical = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get);
         let raw = std::env::var("LARP_WAIT_SPIN_US").ok();
         let requested = raw
             .as_deref()
             .and_then(|value| value.trim().parse::<u32>().ok());
-        let spin_us = parse_wait_spin_us(raw.as_deref());
+        let spin_us = parse_wait_spin_us(raw.as_deref(), logical);
 
         if let Some(requested) = requested {
             if requested > MAX_WAIT_SPIN_US {
@@ -72,13 +102,14 @@ fn wait_spin_us() -> u32 {
                 );
             }
         } else if raw.is_some() {
-            tracing::warn!("invalid LARP_WAIT_SPIN_US; wait polling remains disabled");
+            tracing::warn!("invalid LARP_WAIT_SPIN_US; wait polling disabled");
         }
 
         if spin_us != 0 {
             tracing::info!(
                 spin_us,
-                "opt-in title wait polling enabled (non-alertable single-object waits)"
+                logical,
+                "title wait spin-before-block enabled (LARP_WAIT_SPIN_US=0 disables)"
             );
         }
         spin_us
@@ -87,20 +118,16 @@ fn wait_spin_us() -> u32 {
 
 /// Poll a waitable object briefly before making the requested blocking wait.
 ///
-/// A zero-timeout wait is not a peek: if the object is signaled, the call
-/// performs the normal acquisition/auto-reset and that result belongs to
-/// the caller. Only WAIT_TIMEOUT is safe to retry. If the object is signaled
-/// after the last poll, it remains signaled for the final blocking wait.
-///
-/// A finite timeout can be extended by the spin window plus one in-flight poll;
-/// INFINITE remains infinite because internal WAIT_TIMEOUT results are never returned.
+/// Subtracts elapsed spin time from finite timeouts and preserves `GetLastError`
+/// on `WAIT_FAILED`.
 #[inline]
 fn wait_with_spin(timeout_ms: u32, spin_us: u32, mut wait: impl FnMut(u32) -> u32) -> u32 {
     if timeout_ms == 0 || spin_us == 0 {
         return wait(timeout_ms);
     }
 
-    let deadline = Instant::now() + Duration::from_micros(u64::from(spin_us));
+    let start = Instant::now();
+    let deadline = start + Duration::from_micros(u64::from(spin_us));
     let mut first_poll = true;
     loop {
         if !first_poll && Instant::now() >= deadline {
@@ -110,6 +137,10 @@ fn wait_with_spin(timeout_ms: u32, spin_us: u32, mut wait: impl FnMut(u32) -> u3
 
         let result = wait(0);
         if result != WAIT_TIMEOUT {
+            if result == WAIT_FAILED {
+                let err = unsafe { GetLastError() };
+                unsafe { SetLastError(err) };
+            }
             return result;
         }
 
@@ -127,7 +158,8 @@ fn wait_with_spin(timeout_ms: u32, spin_us: u32, mut wait: impl FnMut(u32) -> u3
         }
     }
 
-    wait(timeout_ms)
+    let rem = remaining_timeout(timeout_ms, start.elapsed());
+    wait(rem)
 }
 
 /// Alertable waits are passed straight through so APC delivery remains exactly
@@ -188,13 +220,17 @@ mod tests {
     };
 
     #[test]
-    fn spin_setting_is_off_by_default_and_bounded() {
-        assert_eq!(parse_wait_spin_us(None), 0);
-        assert_eq!(parse_wait_spin_us(Some("0")), 0);
-        assert_eq!(parse_wait_spin_us(Some(" 50 ")), 50);
-        assert_eq!(parse_wait_spin_us(Some("200")), 200);
-        assert_eq!(parse_wait_spin_us(Some("201")), MAX_WAIT_SPIN_US);
-        assert_eq!(parse_wait_spin_us(Some("not-a-number")), 0);
+    fn spin_setting_auto_enables_on_12_plus_cpus_and_is_bounded() {
+        assert_eq!(parse_wait_spin_us(None, 8), 0);
+        assert_eq!(parse_wait_spin_us(None, 12), AUTO_WAIT_SPIN_US);
+        assert_eq!(parse_wait_spin_us(Some("0"), 16), 0);
+        assert_eq!(parse_wait_spin_us(Some(" 50 "), 4), 50);
+        assert_eq!(parse_wait_spin_us(Some("200"), 16), 200);
+        assert_eq!(parse_wait_spin_us(Some("201"), 16), MAX_WAIT_SPIN_US);
+        assert_eq!(parse_wait_spin_us(Some("not-a-number"), 16), 0);
+        assert_eq!(remaining_timeout(u32::MAX, Duration::from_millis(10)), u32::MAX);
+        assert_eq!(remaining_timeout(17, Duration::from_millis(5)), 12);
+        assert_eq!(remaining_timeout(2, Duration::from_millis(5)), 0);
     }
 
     #[test]

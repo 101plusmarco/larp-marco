@@ -1315,20 +1315,20 @@ fn wake_decoder() {
     static PARKED: AtomicBool = AtomicBool::new(false);
     static DIRTY: AtomicBool = AtomicBool::new(false);
     let Some(thread) = DECODER.get_or_init(|| {
-        let priority = std::env::var("LARP_XMA_PRIORITY")
-            .ok()
-            .and_then(|v| v.trim().parse::<i32>().ok())
-            .map_or(1, |p| p.clamp(-2, 2));
-        tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY)");
+        let realtime = super::audio_rt::realtime_on();
+        let priority = super::audio_rt::decoder_priority(
+            realtime,
+            std::env::var("LARP_XMA_PRIORITY").ok().as_deref(),
+        );
+        tracing::info!(
+            priority,
+            realtime,
+            "XMA decoder: thread (LARP_XMA_PRIORITY / LARP_AUDIO_REALTIME)"
+        );
         decoder_thread(std::thread::Builder::new()
             .name("larp XMA decoder".into())
             .spawn(move || {
-                #[cfg(windows)]
-                if priority != 0 {
-                    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-                    // SAFETY: this thread's own priority.
-                    unsafe { SetThreadPriority(GetCurrentThread(), priority) };
-                }
+                let _mmcss = super::audio_rt::join_decoder_thread("XMA decoder", priority);
                 let mut busy = Vec::new();
                 loop {
                     DIRTY.store(false, Ordering::SeqCst);

@@ -22,8 +22,10 @@
 //!    on, pass every thread start and end on to the attached images.
 
 mod console_insn;
+mod console_rewrite;
 mod crash;
 mod detour;
+pub mod frame_watch;
 mod hooks;
 pub mod prepare;
 pub mod ps5_rumble;

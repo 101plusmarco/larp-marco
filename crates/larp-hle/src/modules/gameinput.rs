@@ -24,7 +24,9 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+pub mod fresh;
 pub mod mouse;
+pub use fresh::before_tick;
 mod drop_pause;
 mod haptics;
 mod taps;
@@ -1038,12 +1040,14 @@ impl Hub {
         larp_gpu::on_every_report(stats::report);
         larp_gpu::queue::on_present(stats::presented);
         hub.poll();
+        fresh::POLLING.store(true, Ordering::Release);
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: poll");
             super::placement::title_thread();
             loop {
-                std::thread::sleep(POLL);
+                let turn = fresh::FRESH.next_turn(POLL);
                 hub.poll();
+                fresh::FRESH.served(turn);
             }
         });
         std::thread::spawn(move || {

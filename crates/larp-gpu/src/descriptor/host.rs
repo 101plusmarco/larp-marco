@@ -1717,6 +1717,22 @@ impl HostHeap {
         }
     }
 
+    /// Remakes every populated sampler slot in this sampler heap.
+    pub(crate) fn remake_all_samplers(&self, base_handle: u64, step: u64) -> u32 {
+        if !self.sampler {
+            return 0;
+        }
+        let mut count = 0u32;
+        for index in 0..self.count {
+            if self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed) != 0 {
+                let handle = base_handle.wrapping_add(u64::from(index) * step);
+                self.remake(index, handle, By::Write);
+                count += 1;
+            }
+        }
+        count
+    }
+
     /// Makes host slot `index` from the record the title has at `handle`
     /// again, changed or not (`super::remake`), as `by` makes it: as
     /// [`HostHeap::mirror_by`], with the record taken for changed
@@ -3828,11 +3844,11 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
-            let desc = unsafe {
+            let desc = crate::anisotropy::host_sampler(unsafe {
                 std::ptr::from_ref(words)
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
-            };
+            });
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))

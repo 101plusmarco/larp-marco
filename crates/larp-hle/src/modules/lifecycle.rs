@@ -17,7 +17,13 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::{
     GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, SetLastError, WPARAM,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+use windows_sys::Win32::System::Power::{
+    ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+};
+use windows_sys::Win32::System::Threading::{
+    ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, NORMAL_PRIORITY_CLASS, SetPriorityClass,
+    TerminateProcess,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
 use windows_sys::core::{PCSTR, PCWSTR};
 
@@ -345,6 +351,13 @@ extern "system" fn window_proc(
     }
     if message == wm::WM_SETFOCUS {
         detach_ime(hwnd);
+        keep_awake_focus(true);
+    }
+    if message == wm::WM_KILLFOCUS {
+        keep_awake_focus(false);
+    }
+    if message == wm::WM_ACTIVATEAPP {
+        keep_awake_focus(wparam != 0);
     }
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
@@ -497,8 +510,50 @@ pub fn wait_for_previous() {
     }
 }
 
+fn keep_awake_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on_default_true("LARP_KEEP_AWAKE");
+        tracing::info!(
+            on,
+            "lifecycle: keep display/system awake while window is in foreground (LARP_KEEP_AWAKE=0 disables)"
+        );
+        on
+    })
+}
+
+fn keep_awake_focus(in_front: bool) {
+    if !keep_awake_enabled() {
+        return;
+    }
+    let flags = if in_front {
+        ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+    } else {
+        ES_CONTINUOUS
+    };
+    // SAFETY: per-thread Windows power execution state toggle.
+    unsafe { SetThreadExecutionState(flags) };
+}
+
+/// Applies optional process priority class (`LARP_PROCESS_PRIORITY=normal|above_normal`).
+pub fn apply_process_priority() {
+    let Some(raw) = std::env::var("LARP_PROCESS_PRIORITY").ok() else {
+        return;
+    };
+    let class = match raw.trim().to_ascii_lowercase().as_str() {
+        "above_normal" | "above-normal" | "high" => ABOVE_NORMAL_PRIORITY_CLASS,
+        "normal" => NORMAL_PRIORITY_CLASS,
+        _ => return,
+    };
+    // SAFETY: adjusts current process priority class.
+    let ok = unsafe { SetPriorityClass(GetCurrentProcess(), class) } != 0;
+    tracing::info!(priority = raw.trim(), ok, "lifecycle: process priority class");
+}
+
 fn end() {
     crate::playtime::checkpoint();
+    // Drain any in-flight background game saves before process exit.
+    super::xgamesave::flush_updates();
     // Release any stiff DualSense triggers and stop pad rumble before terminating.
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.

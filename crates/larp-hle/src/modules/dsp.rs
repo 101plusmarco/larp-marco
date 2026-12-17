@@ -17,14 +17,15 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{Ordering, fence};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 mod convolution;
 mod fft;
 
 use convolution::ConvolutionState;
 
+use super::audio_rt::{OffloadJobs, OffloadLane, OffloadPool, offload_switch_on};
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
@@ -85,21 +86,85 @@ pub struct StreamDesc {
     ir: *const f32,
 }
 
+const IN_FLIGHT_MOST: usize = 2;
+
+fn offload_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = offload_switch_on("LARP_DSP_OFFLOAD");
+        tracing::info!(
+            on,
+            "audio DSP: convolution offload to MMCSS workers (LARP_DSP_OFFLOAD=0 disables)"
+        );
+        on
+    })
+}
+
+static POOL: OffloadPool = OffloadPool::new("DSP convolver", 8, 2);
+
 /// The status block a stream's owner polls.
 #[repr(C)]
 pub struct Status {
-    submitted: u32,
-    completed: u32,
-    reserved: u32,
-    result: HRESULT,
+    submitted: AtomicU32,
+    completed: AtomicU32,
+    reserved: AtomicU32,
+    result: AtomicI32,
+}
+
+struct DspBlock {
+    ticket: u32,
+    input: Option<Box<[f32]>>,
+    output: usize,
+    gains: [f32; 2],
+}
+
+struct StreamLane {
+    frames: u32,
+    channels: u32,
+    convolution: Mutex<Option<ConvolutionState>>,
+    status: Box<Status>,
+    jobs: OffloadJobs<DspBlock>,
+}
+
+impl StreamLane {
+    fn run_block(&self, block: DspBlock) {
+        if block.output != 0 {
+            let mut conv = self.convolution.lock().unwrap_or_else(|e| e.into_inner());
+            if let (Some(conv), Some(input)) = (conv.as_mut(), block.input.as_deref()) {
+                // SAFETY: title owns the output block until `completed` advances past `ticket`.
+                let output =
+                    unsafe { std::slice::from_raw_parts_mut(block.output as *mut f32, BLOCK_SIZE) };
+                if reverb_enabled() {
+                    conv.process(input, output, block.gains);
+                } else {
+                    dry_passthrough(input, output, block.gains);
+                }
+            } else {
+                let samples = (self.frames * self.channels) as usize;
+                // SAFETY: title's output buffer holds one block of the stream.
+                unsafe { std::ptr::write_bytes(block.output as *mut f32, 0, samples) };
+            }
+        }
+        self.status.result.store(S_OK, Ordering::Relaxed);
+        self.status.completed.store(block.ticket, Ordering::Release);
+    }
+}
+
+impl OffloadLane for StreamLane {
+    fn run_one(&self) -> bool {
+        if let Some(block) = self.jobs.pop() {
+            self.run_block(block);
+            self.jobs.finish()
+        } else {
+            false
+        }
+    }
 }
 
 pub struct Stream {
     dsp: *mut Dsp,
-    frames: u32,
-    channels: u32,
-    status: Box<Status>,
-    convolution: Option<ConvolutionState>,
+    offload: bool,
+    lane: Arc<StreamLane>,
 }
 
 /// One block of work.
@@ -202,21 +267,25 @@ pub extern "system" fn XDspActivate(
         }
         *active += 1;
     }
-    let new = Box::new(Stream {
-        dsp,
+    let conv = ConvolutionState::from_desc(desc);
+    let offload = conv.is_some() && offload_on();
+    let lane = Arc::new(StreamLane {
         frames: desc.frames,
         channels: desc.channels,
+        convolution: Mutex::new(conv),
         status: Box::new(Status {
-            submitted: 0,
-            completed: 0,
-            reserved: 0,
-            result: S_OK,
+            submitted: AtomicU32::new(0),
+            completed: AtomicU32::new(0),
+            reserved: AtomicU32::new(0),
+            result: AtomicI32::new(S_OK),
         }),
-        convolution: ConvolutionState::from_desc(desc),
+        jobs: OffloadJobs::default(),
     });
+    let status_ptr = std::ptr::from_ref(&*lane.status);
+    let new = Box::new(Stream { dsp, offload, lane });
     // SAFETY: checked non-null.
     unsafe {
-        status.write(&*new.status);
+        status.write(status_ptr);
         stream.write(Box::into_raw(new));
     }
     S_OK
@@ -228,6 +297,7 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     }
     // SAFETY: made by `XDspActivate`; deactivated once.
     let stream = unsafe { Box::from_raw(stream) };
+    stream.lane.jobs.wait_below(0, "DSP stream deactivate");
     // SAFETY: the connection outlives its streams.
     let dsp = unsafe { &*stream.dsp };
     *dsp.active.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
@@ -235,7 +305,8 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
 }
 
 /// Processes one block and publishes completion: mono 1024-sample convolution
-/// runs on the CPU; unsupported modes write silence.
+/// runs on the MMCSS background offload pool (or inline if offload is disabled);
+/// unsupported modes write silence.
 pub extern "system" fn XDspSubmitCommand(
     stream: *mut Stream,
     command: *const Command,
@@ -246,43 +317,50 @@ pub extern "system" fn XDspSubmitCommand(
     }
     // SAFETY: a stream from `XDspActivate`, the title's command.
     let (stream, command) = unsafe { (&mut *stream, &*command) };
-    if !command.output.is_null() {
-        if let Some(conv) = stream.convolution.as_mut()
-            && !command.input.is_null()
-        {
-            // SAFETY: mono 1024-sample convolution stream; title provides one
-            // `BLOCK_SIZE` input block and one `BLOCK_SIZE` output block.
-            let (input, output) = unsafe {
-                (
-                    std::slice::from_raw_parts(command.input, BLOCK_SIZE),
-                    std::slice::from_raw_parts_mut(command.output, BLOCK_SIZE),
-                )
-            };
-            if reverb_enabled() {
-                conv.process(input, output, command.gains);
-            } else {
-                dry_passthrough(input, output, command.gains);
-            }
-        } else {
-            let samples = (stream.frames * stream.channels) as usize;
-            // SAFETY: the title's output buffer holds one block of the stream.
-            unsafe { std::ptr::write_bytes(command.output, 0, samples) };
-        }
-    }
-    let status = &mut *stream.status;
-    let next = status.submitted.wrapping_add(1);
-    // SAFETY: the status block is read by title code on other threads; the
-    // release fence ensures output samples are visible before `completed`.
-    unsafe {
-        std::ptr::write_volatile(&mut status.submitted, next);
-        std::ptr::write_volatile(&mut status.result, S_OK);
-        fence(Ordering::Release);
-        std::ptr::write_volatile(&mut status.completed, next);
-    }
+    let next = stream
+        .lane
+        .status
+        .submitted
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_add(1);
     if !ticket.is_null() {
         // SAFETY: optional out parameter.
         unsafe { ticket.write(next) };
     }
+    if stream.offload && !command.output.is_null() && !command.input.is_null() {
+        stream
+            .lane
+            .jobs
+            .wait_below(IN_FLIGHT_MOST, "DSP submit backpressure");
+        // Snapshot the input block so the mixer thread can immediately reuse it.
+        // SAFETY: mono 1024-sample convolution stream input buffer.
+        let input = unsafe { std::slice::from_raw_parts(command.input, BLOCK_SIZE) }
+            .to_vec()
+            .into_boxed_slice();
+        let block = DspBlock {
+            ticket: next,
+            input: Some(input),
+            output: command.output as usize,
+            gains: command.gains,
+        };
+        if stream.lane.jobs.push(block) {
+            let lane = Arc::clone(&stream.lane);
+            POOL.schedule(lane);
+        }
+        return S_OK;
+    }
+    let input = (!command.input.is_null() && !command.output.is_null()).then(|| {
+        // SAFETY: mono 1024-sample convolution stream input buffer.
+        unsafe { std::slice::from_raw_parts(command.input, BLOCK_SIZE) }
+            .to_vec()
+            .into_boxed_slice()
+    });
+    stream.lane.run_block(DspBlock {
+        ticket: next,
+        input,
+        output: command.output as usize,
+        gains: command.gains,
+    });
     S_OK
 }
 
@@ -385,9 +463,9 @@ mod tests {
 
             // SAFETY: `status_ptr` points to the stream's live status block until deactivation.
             let status = unsafe { &*status_ptr };
-            assert_eq!(status.submitted, 1);
-            assert_eq!(status.completed, 1);
-            assert_eq!(status.result, S_OK);
+            assert_eq!(status.submitted.load(Ordering::Acquire), 1);
+            assert_eq!(status.completed.load(Ordering::Acquire), 1);
+            assert_eq!(status.result.load(Ordering::Acquire), S_OK);
 
             assert_eq!(XDspDeactivate(stream), S_OK);
         }
@@ -433,8 +511,21 @@ mod tests {
 
         // SAFETY: `status_ptr` points to the stream's live status block until deactivation.
         let status = unsafe { &*status_ptr };
+        // Wait for the background MMCSS DSP offload worker to finish the block.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while status.completed.load(Ordering::Acquire) < 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "DSP offload worker did not complete within 2 s"
+            );
+            std::thread::yield_now();
+        }
         assert_eq!(
-            (status.submitted, status.completed, status.result),
+            (
+                status.submitted.load(Ordering::Acquire),
+                status.completed.load(Ordering::Acquire),
+                status.result.load(Ordering::Acquire)
+            ),
             (1, 1, S_OK)
         );
 

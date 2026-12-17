@@ -254,6 +254,9 @@ fn runs(layout: &larp_formats::texture::Layout, first: u32) -> Option<Vec<(u64, 
     if first == 0 || first >= d.mips {
         return Some(vec![(0, layout.size)]);
     }
+    if crate::volume::active(layout) {
+        return Some(crate::volume::runs(layout, first));
+    }
     if layout.slices == 1 {
         return Some(vec![(0, layout.bytes_from(first))]);
     }

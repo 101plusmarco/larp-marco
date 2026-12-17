@@ -347,15 +347,25 @@ const MEM_WRITE_WATCH: u32 = 0x20_0000;
 /// windows-sys' memory module).
 const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
 
-/// Virtual address space reserved below 4 GiB before `D3D12CreateDevice` runs,
-/// so AMD's `amdxc64.dll` cannot exhaust the low 4 GiB before the title's
-/// `ADDRESS_32BIT` `XMemVirtualAlloc` (185 MiB descriptor heap) runs.
-static LOW4G_CUSHION: Mutex<Option<usize>> = Mutex::new(None);
+#[derive(Clone, Copy)]
+struct Low4gHold {
+    start: usize,
+    len: usize,
+    placeholder: bool,
+}
 
-/// Reserves a 512 MiB virtual-only (`MEM_RESERVE`, zero commit) cushion below
-/// 4 GiB before the host D3D12 device is created. Released automatically if a
-/// 32-bit `XMemVirtualAlloc` needs the space.
+/// Virtual address space reserved below 4 GiB before `D3D12CreateDevice` runs,
+/// so GPU drivers cannot exhaust the low 4 GiB before the title's
+/// `ADDRESS_32BIT` `XMemVirtualAlloc` (185 MiB descriptor heap) runs.
+static LOW4G_CUSHION: Mutex<Option<Low4gHold>> = Mutex::new(None);
+
+/// Reserves up to 512 MiB (stepping down to 185 MiB) as a `MEM_RESERVE_PLACEHOLDER`
+/// (with `MEM_RESERVE` fallback) below 4 GiB before the host D3D12 device is created.
+/// Handed off via placeholder split or released on demand for 32-bit title allocations.
 pub fn reserve_low4g_cushion() {
+    if !larp_core::switch::on_default_true("LARP_EARLY_LOW_HOLD") {
+        return;
+    }
     let mut slot = LOW4G_CUSHION.lock().unwrap_or_else(|e| e.into_inner());
     if slot.is_some() {
         return;
@@ -368,40 +378,95 @@ pub fn reserve_low4g_cushion() {
     let mut parameter = MEM_EXTENDED_PARAMETER::default();
     parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
     parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
-    for mb in [512usize, 384, 256] {
-        // SAFETY: reserves virtual address space only (no commit).
-        let at = unsafe {
-            VirtualAlloc2(
-                GetCurrentProcess(),
-                std::ptr::null(),
-                mb * MIB,
-                MEM_RESERVE,
-                PAGE_NOACCESS,
-                &mut parameter,
-                1,
-            )
-        };
-        if !at.is_null() {
-            *slot = Some(at as usize);
-            tracing::info!(
-                at = format_args!("{at:p}"),
-                size_mb = mb,
-                "xmem: reserved low-4GiB cushion for 32-bit title allocations"
-            );
-            return;
+    for mb in [512usize, 384, 256, 192, 185] {
+        let len = mb * MIB;
+        for placeholder in [true, false] {
+            let kind = if placeholder {
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER
+            } else {
+                MEM_RESERVE
+            };
+            // SAFETY: reserves virtual address space only (no commit).
+            let at = unsafe {
+                VirtualAlloc2(
+                    GetCurrentProcess(),
+                    std::ptr::null(),
+                    len,
+                    kind,
+                    PAGE_NOACCESS,
+                    &mut parameter,
+                    1,
+                )
+            };
+            if !at.is_null() {
+                *slot = Some(Low4gHold {
+                    start: at as usize,
+                    len,
+                    placeholder,
+                });
+                tracing::info!(
+                    at = format_args!("{at:p}"),
+                    size_mb = mb,
+                    placeholder,
+                    "xmem: reserved low-4GiB cushion for 32-bit title allocations"
+                );
+                return;
+            }
         }
     }
 }
 
+/// Transfers a split of the held low-4GiB placeholder directly to a 32-bit
+/// placeholder request (`size >= 185 MiB`, 64 KiB aligned), keeping the tail held.
+fn take_low4g_placeholder(size: usize) -> Option<usize> {
+    const GRANULE: usize = 64 << 10;
+    const DESCRIPTORS: usize = 185 * MIB;
+    if size < DESCRIPTORS || !size.is_multiple_of(GRANULE) {
+        return None;
+    }
+    let mut slot = LOW4G_CUSHION.lock().unwrap_or_else(|e| e.into_inner());
+    let run = (*slot)?;
+    if !run.placeholder || size > run.len {
+        return None;
+    }
+    if size < run.len {
+        // SAFETY: splitting our own placeholder at an aligned prefix.
+        let ok = unsafe {
+            VirtualFree(
+                run.start as *mut c_void,
+                size,
+                MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        *slot = Some(Low4gHold {
+            start: run.start + size,
+            len: run.len - size,
+            placeholder: true,
+        });
+    } else {
+        *slot = None;
+    }
+    tracing::info!(
+        at = format_args!("{:#x}", run.start),
+        size_mb = size / MIB,
+        "xmem: transferred low-4GiB placeholder to title"
+    );
+    Some(run.start)
+}
+
 fn release_low4g_cushion() -> bool {
     let mut slot = LOW4G_CUSHION.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(at) = slot.take() else {
+    let Some(run) = slot.take() else {
         return false;
     };
-    // SAFETY: address returned by `VirtualAlloc2(..., MEM_RESERVE, ...)` above.
-    unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
+    // SAFETY: address returned by `VirtualAlloc2` above.
+    unsafe { VirtualFree(run.start as *mut c_void, 0, MEM_RELEASE) };
     tracing::info!(
-        at = format_args!("{at:#x}"),
+        at = format_args!("{:#x}", run.start),
+        size_mb = run.len / MIB,
         "xmem: released low-4GiB cushion for 32-bit title allocation"
     );
     true
@@ -482,6 +547,13 @@ pub extern "system" fn XMemVirtualAlloc(
         if kind & MEM_RESERVE_PLACEHOLDER == 0 {
             kind |= MEM_WRITE_WATCH;
         }
+    }
+    if constrained && placeholder && flags & ADDRESS_32BIT != 0
+        && let Some(handed) = take_low4g_placeholder(size)
+    {
+        larp_gpu::regions::reserved(handed, size, asked_kind, flags, asked_protect, false);
+        physical().reservations.insert(handed, size);
+        return handed as *mut c_void;
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.

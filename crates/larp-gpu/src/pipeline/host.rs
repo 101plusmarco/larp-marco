@@ -670,6 +670,37 @@ fn with_rect_fallback<T>(
     }
 }
 
+/// Reason a host pipeline creation failed, stored thread-locally so
+/// [`super::replacement_retry`] can inspect driver refusals without changing
+/// the public return type of [`HostPipeline::new`].
+pub(super) enum Refusal {
+    Host {
+        what: &'static str,
+        error: windows::core::Error,
+    },
+}
+
+thread_local! {
+    static LAST_REFUSAL: std::cell::RefCell<Option<Refusal>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn clear_refusal() {
+    LAST_REFUSAL.with(|r| *r.borrow_mut() = None);
+}
+
+pub(super) fn take_refusal() -> Option<Refusal> {
+    LAST_REFUSAL.with(|r| r.borrow_mut().take())
+}
+
+fn note_host_refusal(what: &'static str, error: &windows::core::Error) {
+    LAST_REFUSAL.with(|r| {
+        *r.borrow_mut() = Some(Refusal::Host {
+            what,
+            error: error.clone(),
+        });
+    });
+}
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
@@ -738,6 +769,21 @@ impl HostPipeline {
             translation(s, quad)?;
         }
         let host = host()?;
+        // If a mesh shader's outputs exceed 32 KiB and the paired pixel shader
+        // leaves some attributes unread, swap in a pruned mesh stage before
+        // building the root signature and PSO.
+        let pruned_mesh = if mesh.is_some()
+            && stages.len() >= 2
+            && let Some(ps_t) = translation(stages[1].0, stages[1].2)
+        {
+            stages[0].0.pruned_for_ps(&ps_t.host.dxil)
+        } else {
+            None
+        };
+        let mut stages = stages;
+        if let Some(ref pruned) = pruned_mesh {
+            stages[0].0 = pruned;
+        }
         // The adapter does not change for the process: ask DXGI once, not
         // once per pipeline.
         static IS_AMD: OnceLock<bool> = OnceLock::new();
@@ -903,6 +949,7 @@ impl HostPipeline {
         let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some(), deny) {
             Ok(root) => root,
             Err(e) => {
+                note_host_refusal("root signature", &e);
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                 return None;
             }
@@ -929,6 +976,11 @@ impl HostPipeline {
                 ..Default::default()
             };
             let name = super::blobs::name("compute", &root_blob, &[dxil(0)], "");
+            super::guard::begin();
+            if let Some(e) = super::guard::listed(&name) {
+                note_host_refusal("compute pipeline", &e);
+                return None;
+            }
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -938,12 +990,14 @@ impl HostPipeline {
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
                 |cached| unsafe {
-                    host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+                    super::guard::compute(&host.device, &with_cached(&desc, cached, |d, c| d.CachedPSO = c))
                 },
             );
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
+                    let e = super::guard::faulted(&name, "compute", &format!("{shaders:?}")).unwrap_or(e);
+                    note_host_refusal("compute pipeline", &e);
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     host.log_messages();
                     return None;
@@ -999,6 +1053,11 @@ impl HostPipeline {
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
+            super::guard::begin();
+            if let Some(e) = super::guard::listed(&name) {
+                note_host_refusal("mesh pipeline", &e);
+                return None;
+            }
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -1007,6 +1066,8 @@ impl HostPipeline {
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
                 Err(e) => {
+                    let e = super::guard::faulted(&name, "mesh", &format!("{shaders:?}")).unwrap_or(e);
+                    note_host_refusal("mesh pipeline", &e);
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
                     host.log_messages();
                     return None;
@@ -1090,18 +1151,24 @@ impl HostPipeline {
             None => super::blobs::name("graphics", &root_blob, &[dxil(0), dxil(1)], &state),
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
-            if depth_bounds {
-                return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
+            super::guard::begin();
+            if let Some(e) = super::guard::listed(name) {
+                return Err(e);
             }
-            super::blobs::pipeline(
-                name,
-                "graphics",
-                // SAFETY: the description points at live data; the cached
-                // blob outlives the call.
-                |cached| unsafe {
-                    host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
-                },
-            )
+            let made = if depth_bounds {
+                graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name)
+            } else {
+                super::blobs::pipeline(
+                    name,
+                    "graphics",
+                    // SAFETY: the description points at live data; the cached
+                    // blob outlives the call.
+                    |cached| unsafe {
+                        super::guard::graphics(&host.device, &with_cached(desc, cached, |d, c| d.CachedPSO = c))
+                    },
+                )
+            };
+            made.map_err(|e| super::guard::faulted(name, "graphics", &format!("{shaders:?}")).unwrap_or(e))
         };
         // Before the host compiles it: a crash in the driver's compiler
         // leaves this line without the "made" line after it.
@@ -1130,6 +1197,7 @@ impl HostPipeline {
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
             Fallback::PassedOver => return None,
             Fallback::Refused(e) => {
+                note_host_refusal("graphics pipeline", &e);
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                 host.log_messages();
                 return None;
@@ -1257,7 +1325,7 @@ fn stream_pipeline<S>(
         kind,
         |cached| match cached {
             // SAFETY: the stream holds whole subobjects pointing at live data.
-            None => unsafe { device.CreatePipelineState(&desc) },
+            None => unsafe { super::guard::stream(device, &desc) },
             Some(_) => {
                 let mut with = Cached {
                     // SAFETY: subobjects of plain data and borrowed
@@ -1270,7 +1338,7 @@ fn stream_pipeline<S>(
                     pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
                 };
                 // SAFETY: as above; the cached blob outlives the call.
-                unsafe { device.CreatePipelineState(&desc) }
+                unsafe { super::guard::stream(device, &desc) }
             }
         },
     )

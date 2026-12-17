@@ -218,6 +218,25 @@ pub(crate) fn mirror_now(handle: u64) {
     mirror(handle, host::By::Drain);
 }
 
+/// Remakes every populated host sampler descriptor across all live
+/// shader-visible sampler heaps (used when forced anisotropic filtering
+/// changes at runtime).
+pub(crate) fn remake_samplers() -> u32 {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut remade = 0u32;
+    for &(start, _, at) in heaps.iter() {
+        // SAFETY: `SHADER_HEAPS` read lock keeps every listed heap alive.
+        let heap = unsafe { &*(at as *const Heap) };
+        if !heap.samplers() {
+            continue;
+        }
+        if let Some(Some(host)) = heap.host.get() {
+            remade += host.remake_all_samplers(start, u64::from(increment(heap.desc.kind).unwrap_or(16)));
+        }
+    }
+    remade
+}
+
 /// The title is about to give the view slot at `handle` back to its pool
 /// of single views (`desc_view_pool_free`), which has not run yet: what the
 /// slot showed of the texture registry is over (`crate::texevents`

@@ -59,8 +59,9 @@ fn build() -> &'static [u8; 32] {
         }
         let mut hash = blake3::Hasher::new();
         for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
-            hash.update(&(source.len() as u64).to_le_bytes());
-            hash.update(source.as_bytes());
+            let code = larp_core::code_only::code_only(source);
+            hash.update(&(code.len() as u64).to_le_bytes());
+            hash.update(&code);
         }
         hash.update(&limit.to_le_bytes());
         // So are the view heap's null slot (it differs by host GPU) and the
@@ -77,6 +78,7 @@ fn build() -> &'static [u8; 32] {
         // And whether the host is NVIDIA's, whose graphics stages read user
         // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
         hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+        hash.update(&[larp_shader::emit::amd_profile().key()]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
@@ -516,4 +518,13 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
     // Aux-only edit leaves both `build_digest` and `rules` unchanged: 0 misses.
     assert_eq!(run_pass(&base_rules), 0);
     std::fs::remove_dir_all(dir).expect("remove test scoped cache");
+}
+
+#[test]
+fn comment_and_whitespace_edits_keep_source_digest_stable() {
+    let a = larp_core::code_only::code_only("// doc\nfn f(x: u32) -> u32 { x + 1 }");
+    let b = larp_core::code_only::code_only("/* block */\nfn f(x: u32) -> u32 {\n    x + 1\n}\n");
+    let c = larp_core::code_only::code_only("fn f(x: u32) -> u32 { x + 2 }");
+    assert_eq!(blake3::hash(&a), blake3::hash(&b));
+    assert_ne!(blake3::hash(&a), blake3::hash(&c));
 }

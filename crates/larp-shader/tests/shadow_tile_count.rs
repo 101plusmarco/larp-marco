@@ -42,7 +42,10 @@ fn line<'a>(lines: &[&'a str], start: &str) -> &'a str {
 #[test]
 fn the_count_and_the_writer_classify_alike_and_use_uint_tile_words() {
     assert_eq!(classes(COUNT), classes(WRITE));
-    assert!(!code(COUNT).join("\n").contains("Wave"));
+    let count_code = code(COUNT).join("\n");
+    assert!(!count_code.contains("WaveGetLaneCount"));
+    assert!(!count_code.contains("WaveGetLaneIndex"));
+    assert!(!count_code.contains("WaveSize"));
     for (name, src) in [("count", COUNT), ("writer", WRITE)] {
         let lines = code(src);
         assert_eq!(

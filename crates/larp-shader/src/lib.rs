@@ -17,6 +17,7 @@ pub mod native;
 pub mod resource;
 pub mod spill;
 pub mod structure;
+pub mod wave_skip;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
@@ -70,18 +71,28 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("bvh.rs"),
         include_str!("dxbc.rs"),
         include_str!("dxil.rs"),
+        include_str!("emit/amd.rs"),
         include_str!("emit/bitcode.rs"),
+        include_str!("emit/bitcode/amd.rs"),
+        include_str!("emit/bitcode/lds_cas.rs"),
         include_str!("emit/bitcode/opt.rs"),
+        include_str!("emit/bitcode/opt/flow.rs"),
+        include_str!("emit/bitcode/sig_ids.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/halves.rs"),
         include_str!("emit/lower.rs"),
         include_str!("emit/made.rs"),
+        include_str!("emit/mesh_prune.rs"),
         include_str!("emit/mod.rs"),
+        include_str!("emit/narrow16.rs"),
+        include_str!("emit/out_rows.rs"),
+        include_str!("emit/ray_id_reads.rs"),
         include_str!("emit/sampler.rs"),
         include_str!("emit/shader.rs"),
         include_str!("emit/sites.rs"),
         include_str!("emit/threading.rs"),
+        include_str!("emit/uniform_heap.rs"),
         include_str!("emit/wave.rs"),
         include_str!("gfx10/fields.rs"),
         include_str!("gfx10/mod.rs"),
@@ -94,6 +105,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("resource.rs"),
         include_str!("spill.rs"),
         include_str!("structure.rs"),
+        include_str!("wave_skip.rs"),
     ]
 }
 
@@ -130,8 +142,15 @@ pub fn aux_sources() -> &'static [&'static str] {
 /// The switches the translation of a shader reads (`LARP_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
+    "LARP_EXECZ_WAVE_SKIP",
+    "LARP_INTERP_ROWS",
+    "LARP_LDS_NEGATED_ADD_CAS",
     "LARP_LOOP_REPORT",
     "LARP_MESH_EDGE_FLAGS",
+    "LARP_MESH_OUTPUT_PRUNE",
+    "LARP_RAY_ID_READS",
+    "LARP_SHADER_FLOW",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
+    "LARP_UNIFORM_HEAP",
 ];

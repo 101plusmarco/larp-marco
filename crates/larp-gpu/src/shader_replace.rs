@@ -1042,6 +1042,11 @@ fn initialized_nvidia_shadow_info<T>(
 
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
+/// Whether a replacement file exists for `hash` and `stage`.
+pub(crate) fn has(hash: &str, stage: &str) -> bool {
+    entry(hash, stage).is_some()
+}
+
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let base = entry(hash, stage)?;

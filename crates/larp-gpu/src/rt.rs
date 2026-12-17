@@ -2585,10 +2585,11 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         map().as_mut().and_then(|m| gone(m, dest));
         None
     };
-    let Header { top, flags, count, descs: at } = match header(inputs) {
+    let Header { top, flags: title_flags, count, descs: at } = match header(inputs) {
         Ok(h) => h,
         Err(r) => return refuse(r),
     };
+    let flags = trace_preference::effective(top, title_flags);
     let mut job = Job {
         dest,
         top,
@@ -2892,7 +2893,8 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             }
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
-        let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
+        let flags = trace_preference::effective(h.top, h.flags);
+        let inputs = host_inputs(h.top, flags, h.count, &geometries, instances);
         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
         // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
         unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
@@ -3905,6 +3907,132 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
 const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
 /// D3D12's (and the title's build descriptions') `ALLOW_UPDATE` build flag.
 const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+
+/// Host build-flag policy for acceleration structures:
+/// - `LARP_RT_FAST_TRACE`: upgrades TLAS builds (default `TopLevels`) or TLAS +
+///   non-updatable BLAS builds (`static`/`1`/`all`) from `PREFER_FAST_BUILD` to
+///   `PREFER_FAST_TRACE`; `0`/`off` keeps title flags verbatim.
+/// - `LARP_RT_MINIMIZE`: sets `MINIMIZE_MEMORY` on BLAS builds automatically on
+///   cards with `< 9 GiB` dedicated VRAM (`1`/`on` forces, `0`/`off` disables).
+mod trace_preference {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE,
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY,
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE,
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD,
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+    };
+
+    pub(super) const ALLOW_UPDATE: u32 =
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+    pub(super) const PREFER_FAST_TRACE: u32 =
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+    pub(super) const PREFER_FAST_BUILD: u32 =
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+    pub(super) const MINIMIZE_MEMORY: u32 =
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY.0 as u32;
+    const PERFORM_UPDATE: u32 =
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
+    pub(super) const MINIMIZE_UNDER: u64 = 9 << 30;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) enum Preference {
+        Title,
+        TopLevels,
+        Static,
+    }
+
+    impl Preference {
+        pub(super) fn from_setting(value: Option<&str>) -> Self {
+            match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+                Some("0" | "off" | "no" | "false") => Preference::Title,
+                Some("1" | "static" | "all") => Preference::Static,
+                _ => Preference::TopLevels,
+            }
+        }
+
+        fn get() -> Self {
+            static ONCE: OnceLock<Preference> = OnceLock::new();
+            *ONCE.get_or_init(|| {
+                let value = std::env::var("LARP_RT_FAST_TRACE").ok();
+                let pref = Self::from_setting(value.as_deref());
+                tracing::info!(?pref, "host ray tracing: build trace preference (LARP_RT_FAST_TRACE)");
+                pref
+            })
+        }
+    }
+
+    pub(super) fn host_flags(top: bool, title: u32, pref: Preference) -> u32 {
+        let prefers = match pref {
+            Preference::Title => false,
+            Preference::TopLevels => top,
+            Preference::Static => top || title & ALLOW_UPDATE == 0,
+        };
+        if prefers {
+            (title & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE
+        } else {
+            title
+        }
+    }
+
+    pub(super) fn minimize_for(setting: Option<&str>, dedicated_vram: Option<u64>) -> bool {
+        match setting.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("1" | "on" | "true" | "yes") => true,
+            Some("0" | "off" | "false" | "no") => false,
+            _ => dedicated_vram.is_some_and(|bytes| bytes > 0 && bytes < MINIMIZE_UNDER),
+        }
+    }
+
+    fn minimize() -> bool {
+        static ONCE: OnceLock<bool> = OnceLock::new();
+        *ONCE.get_or_init(|| {
+            let setting = std::env::var("LARP_RT_MINIMIZE").ok();
+            let vram = crate::host::host()
+                .map(|h| h.adapter_memory())
+                .filter(|&b| b > 0);
+            let on = minimize_for(setting.as_deref(), vram);
+            tracing::info!(
+                on,
+                vram_mb = vram.unwrap_or(0) >> 20,
+                threshold_mb = MINIMIZE_UNDER >> 20,
+                "host ray tracing: BLAS MINIMIZE_MEMORY policy (LARP_RT_MINIMIZE)"
+            );
+            on
+        })
+    }
+
+    pub(super) fn with_memory(top: bool, flags: u32, minimize: bool) -> u32 {
+        if minimize && !top {
+            flags | MINIMIZE_MEMORY
+        } else {
+            flags
+        }
+    }
+
+    pub(super) fn effective(top: bool, title: u32) -> u32 {
+        let host = with_memory(top, host_flags(top, title, Preference::get()), minimize());
+        note(top, title, host);
+        host
+    }
+
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+
+    fn note(top: bool, title: u32, host: u32) {
+        let bit = 1u64 << ((u32::from(top) << 5) | (title & 0x3F & !PERFORM_UPDATE));
+        if SEEN.load(Ordering::Relaxed) & bit != 0 || SEEN.fetch_or(bit, Ordering::Relaxed) & bit != 0 {
+            return;
+        }
+        tracing::info!(
+            level = if top { "top" } else { "bottom" },
+            title_flags = format_args!("{:#04x}", title & !PERFORM_UPDATE),
+            host_flags = format_args!("{:#04x}", host & !PERFORM_UPDATE),
+            "host ray tracing: effective build flags"
+        );
+    }
+}
 
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be
 /// made, and then the call's structures have no compacted size.
@@ -6234,6 +6362,33 @@ mod live_parts_tests {
         assert!(batch_needs_barrier(&mut scratch, &mut dest, (0x4000, 0x5000), (0x12800, 0x13800)));
         assert_eq!(scratch, vec![(0x4000, 0x5000)]);
         assert_eq!(dest, vec![(0x12800, 0x13800)]);
+    }
+
+    #[test]
+    fn trace_preference_upgrades_tlas_and_minimizes_small_vram_blas() {
+        use super::trace_preference::*;
+        assert_eq!(
+            host_flags(true, PREFER_FAST_BUILD | ALLOW_UPDATE, Preference::TopLevels),
+            PREFER_FAST_TRACE | ALLOW_UPDATE
+        );
+        assert_eq!(
+            host_flags(false, PREFER_FAST_BUILD, Preference::TopLevels),
+            PREFER_FAST_BUILD
+        );
+        assert_eq!(
+            host_flags(false, PREFER_FAST_BUILD, Preference::Static),
+            PREFER_FAST_TRACE
+        );
+        assert_eq!(
+            host_flags(false, PREFER_FAST_BUILD | ALLOW_UPDATE, Preference::Static),
+            PREFER_FAST_BUILD | ALLOW_UPDATE
+        );
+        assert!(minimize_for(None, Some(8 << 30)));
+        assert!(!minimize_for(None, Some(16 << 30)));
+        assert!(minimize_for(Some("1"), Some(24 << 30)));
+        assert!(!minimize_for(Some("0"), Some(6 << 30)));
+        assert_eq!(with_memory(false, PREFER_FAST_BUILD, true), PREFER_FAST_BUILD | MINIMIZE_MEMORY);
+        assert_eq!(with_memory(true, PREFER_FAST_TRACE, true), PREFER_FAST_TRACE);
     }
 
     #[test]

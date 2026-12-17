@@ -94,6 +94,18 @@ fn main() {
 /// A replacement's stage names and dxc's target profiles.
 const STAGES: [(&str, &str); 4] = [("compute", "cs_6_6"), ("pixel", "ps_6_6"), ("vertex", "vs_6_6"), ("mesh", "ms_6_6")];
 
+/// Counts `RayQuery<...>` template declarations that omit `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES`.
+fn queries_without_skip(text: &str) -> usize {
+    text.split("RayQuery<")
+        .skip(1)
+        .filter(|rest| {
+            rest.split('>')
+                .next()
+                .is_some_and(|flags| !flags.contains("RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES"))
+        })
+        .count()
+}
+
 /// The target profile of a file named `<16 hex>.<stage>` (without its
 /// extension); `None` for any other name.
 fn profile(name: &str) -> Option<&'static str> {
@@ -267,6 +279,19 @@ fn replacements() {
         }
     }
     files.sort();
+    let unskipped: Vec<String> = files
+        .iter()
+        .filter(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("hlsl" | "hlsli")))
+        .filter_map(|p| {
+            let n = queries_without_skip(&std::fs::read_to_string(p).ok()?);
+            (n > 0).then(|| format!("{}: {n}", p.display()))
+        })
+        .collect();
+    assert!(
+        unskipped.is_empty(),
+        "replacement shaders: RayQuery templates without RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES:\n{}",
+        unskipped.join("\n")
+    );
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut include = None;
     shader_inputs(&shaders, &mut include);

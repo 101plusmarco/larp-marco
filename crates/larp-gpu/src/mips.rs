@@ -519,9 +519,10 @@ static BUFFERS: AtomicU64 = AtomicU64::new(0);
 /// What a drain puts on the queue for the handles (`Host::texture_send`),
 /// in the order queued.
 pub(crate) enum Op {
-    /// Detiled levels into a change's texture: per subresource, the
-    /// footprint of its bytes in `buffer`.
-    Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
+    /// Detiled levels into a change's texture: per subresource, destination
+    /// depth slice `z` (non-zero for partial 3D volume depth-slice groups),
+    /// and the footprint of its bytes in `buffer`.
+    Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
     /// Levels a change keeps, from the texture the handle showed into the
     /// change's: (source subresource, destination subresource).
     Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)> },
@@ -1197,13 +1198,7 @@ fn shifted_layout(key: &[u32; 14], first: u32) -> Option<larp_formats::texture::
 /// Where the layout puts level `level` of slice `slice` in the range's
 /// image: `[start, end)`.
 fn place(layout: &larp_formats::texture::Layout, level: u32, slice: u32) -> (u64, u64) {
-    let m = &layout.mips[level as usize];
-    let start = u64::from(slice) * layout.slice_size + m.offset;
-    let extent = match m.tail {
-        Some(_) => layout.alignment,
-        None => u64::from(m.pitch) * u64::from(m.rows) * u64::from(layout.desc.element_bytes),
-    };
-    (start, start + extent)
+    crate::volume::span(layout, level, slice)
 }
 
 /// The subresource of `hosted` (of `shape`) that holds title level `level`
@@ -1259,7 +1254,14 @@ fn relocated(
     r.slice_size = len;
     r.size = len;
     for (level, m) in r.mips.iter_mut().enumerate() {
-        m.offset = if pieces.contains(&(level as u32 + shift, slice)) { place(layout, level as u32, slice).0 - offset } else { 0 };
+        if pieces.contains(&(level as u32 + shift, slice)) {
+            m.offset = place(layout, level as u32, slice).0 - offset;
+            if crate::volume::active(layout) {
+                m.depth = crate::volume::planes(layout, level as u32, slice).1;
+            }
+        } else {
+            m.offset = 0;
+        }
     }
     r
 }
@@ -1302,17 +1304,18 @@ fn detile(
         None => (shape.layout(), 0),
     };
     let three_d = layout.desc.dimension == larp_formats::texture::Dimension::Tex3d;
+    let volume_mips = crate::volume::active(layout);
     let len = bytes.len() as u64;
     let end = offset + len;
     let whole = offset == 0 && len >= layout.size;
-    if !whole && (layout.thick || three_d || layout.desc.samples != 1) {
+    if !whole && ((layout.thick && !volume_mips) || (three_d && !volume_mips) || layout.desc.samples != 1) {
         d.misplaced = true;
         return d;
     }
-    let slices = if three_d { 1 } else { layout.slices };
     let mut pieces = Vec::new();
     for level in new.0.max(shift)..new.1.min(layout.desc.mips + shift) {
-        for slice in 0..slices {
+        let groups = if whole && three_d { 1 } else { crate::volume::groups(layout, level - shift) };
+        for slice in 0..groups {
             if whole {
                 pieces.push((level, slice));
                 continue;
@@ -1333,14 +1336,21 @@ fn detile(
     let mut parts = Vec::with_capacity(pieces.len());
     let mut total = 0u64;
     for &(level, slice) in &pieces {
-        let Some(sub) = subresource(shape, hosted, level, slice) else {
+        let sub_slice = if three_d { 0 } else { slice };
+        let Some(sub) = subresource(shape, hosted, level, sub_slice) else {
             d.misplaced = true;
             continue;
         };
-        let Some((mut f, rows, row_bytes, n)) = footprint(hosted.desc(), sub) else {
+        let Some((mut f, rows, row_bytes, mut n)) = footprint(hosted.desc(), sub) else {
             d.misplaced = true;
             continue;
         };
+        let split = volume_mips && !whole;
+        if split {
+            let depth = crate::volume::planes(layout, level - shift, slice).1;
+            f.Footprint.Depth = depth;
+            n = u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(depth);
+        }
         total = total.next_multiple_of(PLACEMENT);
         f.Offset = total;
         total += n;
@@ -1378,7 +1388,11 @@ fn detile(
             continue;
         }
         for &&(level, slice, sub, f, rows, row_bytes) in &these {
-            d.done.push((level, slice));
+            if whole && volume_mips {
+                d.done.extend((0..crate::volume::groups(layout, level - shift)).map(|g| (level, g)));
+            } else {
+                d.done.push((level, slice));
+            }
             if hashes {
                 // SAFETY: the upload memory holds the footprint, written by
                 // the detiling just now.
@@ -1387,7 +1401,12 @@ fn detile(
             add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
             let mut f = f;
             f.Offset += at;
-            copies.push((sub, f));
+            let z = if volume_mips && !whole {
+                crate::volume::planes(layout, level - shift, slice).0
+            } else {
+                0
+            };
+            copies.push((sub, z, f));
         }
         // The title's CPU reads level 0: a plain image of it, tight rows.
         if cpu && these.iter().any(|p| p.0 == 0) {
@@ -1461,9 +1480,8 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
         return;
     }
     let layout = shape.layout();
-    let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
     let missing = (c.new.0..c.new.1.min(layout.desc.mips))
-        .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
+        .flat_map(|level| (0..crate::volume::groups(layout, level)).map(move |slice| (level, slice)))
         .filter(|p| !c.done.contains(p))
         .count();
     if missing > 0 {
@@ -1491,8 +1509,9 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                 let mut subresources = Vec::new();
                 let mut lacking = 0;
                 let mut bytes = 0;
+                let sub_slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
                 for &level in &kept {
-                    for slice in 0..slices {
+                    for slice in 0..sub_slices {
                         match (subresource(old_shape, old, level, slice), subresource(&shape, &hosted, level, slice)) {
                             (Some(from), Some(to)) => {
                                 subresources.push((from, to));
@@ -1987,7 +2006,7 @@ struct Unsent {
     buffer: ID3D12Resource,
     /// The mapping's start: the footprints' offsets are from there.
     base: *const u8,
-    copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+    copies: Vec<(u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
 }
 // SAFETY: detiling finishes before publication. The upload allocation is
 // dedicated or cut from an append-only arena, and the card only reads it.
@@ -2054,8 +2073,8 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             let mips = shape.layout().desc.mips;
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
             let layout = shape.layout();
-            let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
-            let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
+            let expected: u32 = (0..mips).map(|level| crate::volume::groups(layout, level)).sum();
+            let missing = expected as usize - d.done.len().min(expected as usize);
             if d.misplaced || missing > 0 {
                 premise(PLACE, || {
                     format!(
@@ -2556,10 +2575,10 @@ fn plan(shape: &Shape, hosted: &Hosted, level: u32) -> Option<Plan> {
 /// Substitute the detiler's offsets and pitches without changing slice order.
 fn upload_footprints(
     parts: &mut [(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
-    copies: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    copies: &[(u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
 ) -> Result<(), u32> {
     for (sub, footprint) in parts {
-        *footprint = copies.iter().find(|c| c.0 == *sub).ok_or(*sub)?.1;
+        *footprint = copies.iter().find(|c| c.0 == *sub).ok_or(*sub)?.2;
     }
     Ok(())
 }
@@ -2654,7 +2673,7 @@ mod upload_image_tests {
             Footprint: D3D12_SUBRESOURCE_FOOTPRINT { RowPitch: pitch, Depth: 1, ..Default::default() },
         };
         let mut level = [(2, footprint(0, 2)), (6, footprint(4, 2))];
-        let copies = [(6, footprint(0, 3)), (2, footprint(8, 4))];
+        let copies = [(6, 0, footprint(0, 3)), (2, 0, footprint(8, 4))];
         upload_footprints(&mut level, &copies).unwrap();
 
         let mapped = [21, 22, 0, 23, 24, 0, 0, 0, 11, 12, 0, 0, 13, 14];

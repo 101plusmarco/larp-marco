@@ -129,7 +129,7 @@ impl Fields {
 /// The console's sampler description (27 words), sanitized for D3D12.
 pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
-    Fields {
+    let desc = Fields {
         mag: words[1],
         min: words[2],
         mip: words[3],
@@ -142,7 +142,8 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
     }
-    .host(aniso_point_mip)
+    .host(aniso_point_mip);
+    crate::anisotropy::host_sampler(desc)
 }
 
 #[cfg(test)]
