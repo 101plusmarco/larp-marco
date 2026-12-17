@@ -838,8 +838,11 @@ impl Read {
                 self.twins.push((false, at, twin, r.sub));
             }
         }
-        self.candidates
-            .push(crate::keep_contents::candidate([before.0, after.0], has_twin));
+        self.candidates.push(crate::keep_contents::candidate(
+            [before.0, after.0],
+            has_twin,
+            copy.pooled(),
+        ));
         self.textures.push(Texture {
             sync: [before.2, after.2],
             access: [before.1, after.1],

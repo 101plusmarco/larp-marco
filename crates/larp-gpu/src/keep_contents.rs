@@ -37,6 +37,7 @@ pub(crate) fn on() -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Left {
     Twinned,
+    Pooled,
     Undefined,
     Mixed,
     Used,
@@ -50,12 +51,14 @@ pub(crate) enum Candidate {
     Left(Left),
 }
 
-pub(crate) fn candidate(layout: [u32; 2], twinned: bool) -> Candidate {
+pub(crate) fn candidate(layout: [u32; 2], twinned: bool, pooled: bool) -> Candidate {
     let (from, to) = (layout[0] == LAYOUT_UNDEFINED, layout[1] == LAYOUT_UNDEFINED);
     if from == to {
         Candidate::No
     } else if twinned {
         Candidate::Left(Left::Twinned)
+    } else if pooled {
+        Candidate::Left(Left::Pooled)
     } else if from {
         Candidate::Out
     } else {
@@ -324,6 +327,26 @@ mod tests {
         assert_eq!(
             moves(shape, WHOLE, &[(WHOLE, 2)], LAYOUT_COMMON),
             vec![(WHOLE, 2)]
+        );
+    }
+
+    #[test]
+    fn pooled_and_twinned_textures_are_left_untouched() {
+        assert_eq!(
+            candidate([LAYOUT_UNDEFINED, LAYOUT_COMMON], false, true),
+            Candidate::Left(Left::Pooled)
+        );
+        assert_eq!(
+            candidate([LAYOUT_COMMON, LAYOUT_UNDEFINED], false, true),
+            Candidate::Left(Left::Pooled)
+        );
+        assert_eq!(
+            candidate([LAYOUT_UNDEFINED, LAYOUT_COMMON], true, false),
+            Candidate::Left(Left::Twinned)
+        );
+        assert_eq!(
+            candidate([LAYOUT_UNDEFINED, LAYOUT_COMMON], false, false),
+            Candidate::Out
         );
     }
 }

@@ -36,6 +36,10 @@ pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
 const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
 
+/// Maximum reset allocators kept per thread per kind so bursts during
+/// off-submit retirement do not retain unbounded command-buffer memory.
+const KEEP: usize = 8;
+
 /// One thread's reset-and-free allocators, by kind (LIFO for hot reuse).
 struct Home<T> {
     by_kind: Mutex<[Vec<T>; 2]>,
@@ -47,8 +51,21 @@ impl<T> Home<T> {
     }
 
     fn push(&self, kind: usize, item: T, free_count: &AtomicUsize) {
-        self.by_kind.lock().unwrap_or_else(|e| e.into_inner())[kind].push(item);
-        free_count.fetch_add(1, Relaxed);
+        self.push_capped(kind, item, KEEP, free_count);
+    }
+
+    fn push_capped(&self, kind: usize, item: T, limit: usize, free_count: &AtomicUsize) {
+        let excess = {
+            let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
+            if by_kind[kind].len() < limit {
+                by_kind[kind].push(item);
+                free_count.fetch_add(1, Relaxed);
+                None
+            } else {
+                Some(item)
+            }
+        };
+        drop(excess);
     }
 
     fn pop(&self, kind: usize, free_count: &AtomicUsize) -> Option<T> {
@@ -240,6 +257,21 @@ mod tests {
 
         drop(home);
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn home_caps_kept_allocators_per_kind_and_drops_excess() {
+        let free_count = AtomicUsize::new(0);
+        let home = Home::new();
+
+        for i in 0..5u32 {
+            home.push_capped(DIRECT, i, 2, &free_count);
+        }
+        assert_eq!(free_count.load(Relaxed), 2);
+        assert_eq!(home.pop(DIRECT, &free_count), Some(1));
+        assert_eq!(home.pop(DIRECT, &free_count), Some(0));
+        assert_eq!(home.pop(DIRECT, &free_count), None);
+        assert_eq!(free_count.load(Relaxed), 0);
     }
 }
 

@@ -163,6 +163,7 @@ impl OffloadLane for StreamLane {
 
 pub struct Stream {
     dsp: *mut Dsp,
+    has_conv: bool,
     offload: bool,
     lane: Arc<StreamLane>,
 }
@@ -268,7 +269,8 @@ pub extern "system" fn XDspActivate(
         *active += 1;
     }
     let conv = ConvolutionState::from_desc(desc);
-    let offload = conv.is_some() && offload_on();
+    let has_conv = conv.is_some();
+    let offload = has_conv && offload_on();
     let lane = Arc::new(StreamLane {
         frames: desc.frames,
         channels: desc.channels,
@@ -282,7 +284,7 @@ pub extern "system" fn XDspActivate(
         jobs: OffloadJobs::default(),
     });
     let status_ptr = std::ptr::from_ref(&*lane.status);
-    let new = Box::new(Stream { dsp, offload, lane });
+    let new = Box::new(Stream { dsp, has_conv, offload, lane });
     // SAFETY: checked non-null.
     unsafe {
         status.write(status_ptr);
@@ -349,8 +351,8 @@ pub extern "system" fn XDspSubmitCommand(
         }
         return S_OK;
     }
-    let input = (!command.input.is_null() && !command.output.is_null()).then(|| {
-        // SAFETY: mono 1024-sample convolution stream input buffer.
+    let input = (stream.has_conv && !command.input.is_null() && !command.output.is_null()).then(|| {
+        // SAFETY: `has_conv` guarantees mono 1024-sample convolution stream input buffer.
         unsafe { std::slice::from_raw_parts(command.input, BLOCK_SIZE) }
             .to_vec()
             .into_boxed_slice()
@@ -541,6 +543,44 @@ mod tests {
                 "sample {i}: {sample} vs {expected}"
             );
         }
+
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn non_convolution_512_frame_stream_writes_silence_without_overreading_input() {
+        let mut backing = vec![0u8; 0x2_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                backing.as_mut_ptr().cast(),
+                backing.len() as u32,
+                4,
+                4,
+                2,
+                &mut dsp,
+            ),
+            S_OK
+        );
+
+        let desc = test_desc(CONVOLUTION, 512, 1, &[]);
+        let mut status_ptr = std::ptr::null();
+        let mut stream = std::ptr::null_mut();
+        assert_eq!(XDspActivate(dsp, &desc, &mut status_ptr, &mut stream), S_OK);
+
+        let input = vec![1.0f32; 512];
+        let mut output = vec![1.0f32; 512];
+        let cmd = Command {
+            gains: [1.0, 1.0],
+            input: input.as_ptr(),
+            output: output.as_mut_ptr(),
+            reserved: 0,
+        };
+        let mut ticket = 0u32;
+        assert_eq!(XDspSubmitCommand(stream, &cmd, &mut ticket), S_OK);
+        assert_eq!(ticket, 1);
+        assert!(output.iter().all(|&s| s == 0.0));
 
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
